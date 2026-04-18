@@ -2,6 +2,7 @@
 #![deny(clippy::disallowed_macros)]
 
 pub mod cli;
+pub mod hyper;
 pub mod logging_init;
 pub mod paths;
 

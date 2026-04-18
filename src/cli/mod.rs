@@ -2,20 +2,22 @@ pub mod cache;
 pub mod facet_shape;
 pub mod global_args;
 pub mod home;
+pub mod open;
 
 use crate::cli::cache::CacheArgs;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::home::HomeArgs;
+use crate::cli::open::OpenArgs;
 use arbitrary::Arbitrary;
 use eyre::Context;
 use facet::Facet;
 use figue::FigueBuiltins;
 use figue::{self as args};
 
-/// Bootstrap utilities for Teamy Hyper Backup Explorer.
+/// Bootstrap utilities and read-only backup session entrypoints.
 ///
-/// The current scaffold focuses on logging, path resolution, and other runtime plumbing
-/// used while reverse engineering Synology Hyper Backup Explorer.
+/// The current scaffold focuses on logging, path resolution, and the first read-only
+/// backup opening flow used while reverse engineering Synology Hyper Backup Explorer.
 ///
 /// Environment variables:
 /// - `TEAMY_HYPER_BACKUP_EXPLORER_HOME_DIR` overrides the resolved application home directory.
@@ -66,6 +68,8 @@ pub enum Command {
     Cache(CacheArgs),
     /// Home-related commands.
     Home(HomeArgs),
+    /// Open a backup in a read-only session.
+    Open(OpenArgs),
 }
 
 impl Command {
@@ -76,6 +80,7 @@ impl Command {
         match self {
             Command::Cache(args) => args.invoke().await,
             Command::Home(args) => args.invoke().await,
+            Command::Open(args) => args.invoke().await,
         }
     }
 }

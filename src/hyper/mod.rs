@@ -1,0 +1,24 @@
+pub mod archive;
+pub mod extract;
+pub mod index;
+pub mod metadata;
+pub mod session;
+pub mod sqlite;
+pub mod vfs;
+
+pub use archive::BackupArchive;
+pub use archive::BackupStatus;
+pub use archive::IndexDirectoryStatus;
+pub use extract::copy_virtual_file;
+pub use index::BucketIndexEntry;
+pub use index::ChunkIndexDescriptor;
+pub use index::FileChunkRecord;
+pub use index::VirtualFileRecord;
+pub use metadata::BackupVersion;
+pub use metadata::GuardConfigSnapshot;
+pub use session::Session;
+pub use session::SessionResponse;
+pub use sqlite::FileInfoDatabaseSummary;
+pub use vfs::DirectoryEntry;
+pub use vfs::EntryKind;
+pub use vfs::VirtualPath;

@@ -7,12 +7,13 @@
 
 `teamy-hyper-backup-explorer` is a Rust CLI workbench for reverse engineering Synology Hyper Backup Explorer and building a native replacement.
 
-The repository currently focuses on the shared CLI runtime, logging, profiler wiring, and path management needed before archive parsing commands are implemented.
+The repository currently focuses on the shared CLI runtime, logging, profiler wiring, and the first read-only backup opening flow used to validate archive metadata against real backups.
 
 ## Current Command Surface
 
 The bootstrap command surface exposes:
 
+- `open <path-to-SynologyHyperBackup.bkpi>`: open a backup in a read-only session with `status`, `pwd`, `ls`, `cd`, `copy`, `help`, `exit`, and `quit`
 - `home show`: print the resolved application home directory
 - `home open`: open the application home directory in the platform file manager
 - `cache show`: print the resolved cache directory
@@ -25,6 +26,18 @@ Inspect the current CLI surface:
 
 ```powershell
 cargo run -- --help
+```
+
+Open a backup and inspect the currently implemented status view:
+
+```powershell
+cargo run -- open "J:\nas-ds418j_1.hbk\SynologyHyperBackup.bkpi"
+```
+
+Drive the first session commands non-interactively from stdin:
+
+```powershell
+@("pwd", "ls", "cd video", "pwd", "ls", "cd 2017", "copy FHD3000.mov C:\temp\FHD3000.mov", "status", "exit") | cargo run -- open "J:\nas-ds418j_1.hbk\SynologyHyperBackup.bkpi"
 ```
 
 Show the resolved application home directory:

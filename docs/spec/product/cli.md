@@ -5,7 +5,34 @@ This specification covers the current bootstrap command line behavior exposed by
 ## Command Surface
 
 cli[command.surface.core]
-The CLI must expose the `cache` and `home` command groups.
+The CLI must expose the `cache` and `home` command groups and the `open` command.
+
+cli[command.surface.open]
+The `open` command must accept a path to a `SynologyHyperBackup.bkpi` file and open a read-only session for that backup.
+
+cli[command.surface.open.repl]
+When `open` is run interactively, it must start a line-oriented REPL.
+
+cli[command.surface.open.status]
+The initial `open` session must support a `status` command that renders metadata from the opened backup.
+
+cli[command.surface.open.pwd]
+The initial `open` session must support a `pwd` command that prints the current virtual path.
+
+cli[command.surface.open.ls]
+The initial `open` session must support an `ls` command that lists the current virtual directory from backup metadata.
+
+cli[command.surface.open.cd]
+The initial `open` session must support a `cd` command that changes the current virtual directory.
+
+cli[command.surface.open.copy]
+The initial `open` session must support a `copy` command that copies a file from the backup to a destination path outside the backup root.
+
+cli[command.surface.open.help]
+The initial `open` session must support a `help` command.
+
+cli[command.surface.open.exit]
+The initial `open` session must support `exit` and `quit` commands.
 
 cli[command.surface.cache]
 The `cache` command group must expose the `show`, `open`, and `clean` subcommands.
