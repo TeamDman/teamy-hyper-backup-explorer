@@ -121,6 +121,43 @@ fn session_supports_copy() {
     );
 }
 
+#[test]
+fn session_resolves_share_and_directory_names_ignoring_ascii_case() {
+    let fixture = TestBackupFixture::create();
+
+    let mut session = Session::open(fixture.bkpi_path()).expect("fixture should open");
+    session
+        .run_line("cd VIDEO")
+        .expect("share lookup should ignore case");
+    session
+        .run_line("cd albums")
+        .expect("directory lookup should ignore case");
+
+    let listing = session.run_line("ls").expect("ls should succeed");
+    assert_eq!(listing.output, "<empty>");
+}
+
+#[test]
+fn session_supports_copy_with_mixed_case_source_path() {
+    let fixture = TestBackupFixture::create();
+
+    let mut session = Session::open(fixture.bkpi_path()).expect("fixture should open");
+
+    let destination = fixture
+        .root_path()
+        .join("copied files")
+        .join("README copied mixed-case.txt");
+    let copy_command = format!("copy VIDEO/readme.TXT \"{}\"", destination.display());
+    let response = session
+        .run_line(&copy_command)
+        .expect("mixed-case copy should succeed");
+    assert!(response.output.contains("Copied /VIDEO/readme.TXT to"));
+    assert_eq!(
+        std::fs::read(&destination).expect("copied file should exist"),
+        b"hello world"
+    );
+}
+
 struct TestBackupFixture {
     temp_dir: TempDir,
     bkpi_path: PathBuf,
@@ -293,9 +330,20 @@ fn create_share_db(path: &Path) {
         .expect("should create version_list table");
 
     let root_name_id = name_id_from_path(".");
+    let albums_name_id = name_id_from_path("Albums");
     let year_name_id = name_id_from_path("2017");
     let readme_name_id = name_id_from_path("README.txt");
     let movie_name_id = name_id_from_path("2017/FHD1000.mov");
+
+    insert_share_row(
+        &connection,
+        &albums_name_id,
+        &root_name_id,
+        0,
+        "Albums",
+        4096,
+        0x41C0,
+    );
 
     insert_share_row(
         &connection,

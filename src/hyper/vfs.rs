@@ -124,7 +124,10 @@ pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec
     let Some(share_name) = path.share_name() else {
         bail!("Virtual path {} is missing a share name", path.render());
     };
-    let share_db_path = archive.share_root_dir().join(share_name).join("1.db");
+    let shares = list_root_shares(archive.share_root_dir())?;
+    let share = find_unique_path_match(&shares, share_name, path, |entry| entry.name.as_str())?
+        .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))?;
+    let share_db_path = archive.share_root_dir().join(&share.name).join("1.db");
     if !share_db_path.is_file() {
         bail!("Share database {} does not exist", share_db_path.display());
     }
@@ -132,16 +135,19 @@ pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec
     let mut parent_name_id = share_root_name_id();
     for segment in path.descendants() {
         let entries = list_share_directory_rows(&share_db_path, &parent_name_id)?;
-        let child = entries
-            .into_iter()
-            .find(|entry| entry.file_name == *segment)
-            .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))?;
+        let child =
+            find_unique_path_match(&entries, segment, path, |entry| entry.file_name.as_str())?
+                .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))?;
 
         if !is_directory_mode(child.mode) {
-            bail!("{} is not a directory in {}", segment, path.render());
+            bail!(
+                "{} is not a directory in {}",
+                child.file_name,
+                path.render()
+            );
         }
 
-        parent_name_id = child.name_id;
+        parent_name_id.clone_from(&child.name_id);
     }
 
     let entries = list_share_directory_rows(&share_db_path, &parent_name_id)?;
@@ -160,10 +166,38 @@ pub fn resolve_entry(archive: &BackupArchive, path: &VirtualPath) -> Result<Dire
         bail!("Missing entry name in virtual path {}", path.render());
     };
 
-    list_directory(archive, &parent)?
-        .into_iter()
-        .find(|entry| entry.name == name)
+    let entries = list_directory(archive, &parent)?;
+    find_unique_path_match(&entries, name, path, |entry| entry.name.as_str())?
+        .cloned()
         .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))
+}
+
+fn find_unique_path_match<'a, T>(
+    entries: &'a [T],
+    requested: &str,
+    path: &VirtualPath,
+    name_of: impl Fn(&T) -> &str,
+) -> Result<Option<&'a T>> {
+    if let Some(exact_match) = entries.iter().find(|entry| name_of(entry) == requested) {
+        return Ok(Some(exact_match));
+    }
+
+    let mut case_insensitive_matches = entries
+        .iter()
+        .filter(|entry| name_of(entry).eq_ignore_ascii_case(requested));
+    let Some(first_match) = case_insensitive_matches.next() else {
+        return Ok(None);
+    };
+
+    if case_insensitive_matches.next().is_some() {
+        bail!(
+            "Virtual path {} is ambiguous because multiple entries match {} ignoring ASCII case",
+            path.render(),
+            requested,
+        );
+    }
+
+    Ok(Some(first_match))
 }
 
 fn list_root_shares(share_root_dir: &Path) -> Result<Vec<DirectoryEntry>> {

@@ -175,7 +175,7 @@ impl BackupArchive {
 
     #[must_use]
     pub(crate) fn bucket_data_dir(&self) -> PathBuf {
-        self.backup_root.join("Pool").join("0").join("0")
+        self.backup_root.join("Pool").join("0")
     }
 
     /// # Errors

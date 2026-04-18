@@ -1,4 +1,5 @@
 use crate::hyper::archive::BackupArchive;
+use crate::hyper::index::ChunkRefResolution;
 use crate::hyper::index::FileChunkContinuation;
 use crate::hyper::index::ResolvedChunkRef;
 use crate::hyper::index::detect_continuation_entry_encoding;
@@ -87,7 +88,12 @@ pub fn copy_virtual_file(
             copy_state.bucket_data_dir,
             chunk_ref,
         )?;
-        remaining = write_resolved_chunk(&mut copy_state, remaining, &resolved)?;
+        remaining = match resolved {
+            ChunkRefResolution::Data(resolved) => {
+                write_resolved_chunk(&mut copy_state, remaining, &resolved)?
+            }
+            ChunkRefResolution::Skip => remaining,
+        };
         if remaining == 0 {
             break;
         }
@@ -140,6 +146,7 @@ fn write_resolved_chunk(
 
     let chunk_bytes = read_bucket_chunk_bytes(
         copy_state.bucket_data_dir,
+        resolved.bucket_segment_id,
         resolved.bucket_id,
         resolved.index_entry.bucket_offset,
         resolved.index_entry.chunk_size,
@@ -147,8 +154,9 @@ fn write_resolved_chunk(
     let checksum = Md5::digest(&chunk_bytes);
     if checksum.as_slice() != resolved.index_entry.checksum {
         bail!(
-            "Chunk checksum mismatch while copying {} from bucket {}",
+            "Chunk checksum mismatch while copying {} from bucket {}/{}",
             copy_state.source.render(),
+            resolved.bucket_segment_id,
             resolved.bucket_id,
         );
     }
@@ -224,7 +232,12 @@ fn copy_file_chunk_continuation_block(
             copy_state.bucket_data_dir,
             entry.chunk_ref,
         )?;
-        remaining = write_resolved_chunk(copy_state, remaining, &resolved)?;
+        remaining = match resolved {
+            ChunkRefResolution::Data(resolved) => {
+                write_resolved_chunk(copy_state, remaining, &resolved)?
+            }
+            ChunkRefResolution::Skip => remaining,
+        };
         if remaining == 0 {
             break;
         }
@@ -250,7 +263,12 @@ fn copy_chunk_index_descriptor_run(
             copy_state.bucket_data_dir,
             chunk_ref,
         )?;
-        remaining = write_resolved_chunk(copy_state, remaining, &resolved)?;
+        remaining = match resolved {
+            ChunkRefResolution::Data(resolved) => {
+                write_resolved_chunk(copy_state, remaining, &resolved)?
+            }
+            ChunkRefResolution::Skip => remaining,
+        };
         chunk_ref += 29;
     }
 
