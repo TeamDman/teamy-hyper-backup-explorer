@@ -1,8 +1,11 @@
 use crate::hyper::archive::BackupArchive;
+use crate::hyper::index::FileChunkContinuation;
 use crate::hyper::index::ResolvedChunkRef;
+use crate::hyper::index::detect_continuation_entry_encoding;
+use crate::hyper::index::has_shard_at_offset;
 use crate::hyper::index::read_bucket_chunk_bytes;
+use crate::hyper::index::read_continuation_chunk_ref_entry;
 use crate::hyper::index::read_file_chunk_record;
-use crate::hyper::index::read_sharded_u64;
 use crate::hyper::index::read_virtual_file_record;
 use crate::hyper::index::resolve_aux_chunk_ref;
 use crate::hyper::index::resolve_chunk_ref;
@@ -67,45 +70,38 @@ pub fn copy_virtual_file(
         file_chunk_index_dir,
         u64::from(virtual_record.file_chunk_offset),
     )?;
-    let chunk_index_refs = file_chunk_record.chunk_index_refs;
-    let continuation = file_chunk_record.continuation;
-
     let chunk_index_dir = archive.chunk_index_dir();
     let bucket_data_dir = archive.bucket_data_dir();
     let mut remaining = entry.size;
+    let mut copy_state = CopyState {
+        chunk_index_dir: &chunk_index_dir,
+        bucket_data_dir: &bucket_data_dir,
+        source,
+        final_destination: &final_destination,
+        output: &mut output,
+    };
 
-    for chunk_ref in chunk_index_refs {
-        let resolved = resolve_chunk_ref(&chunk_index_dir, &bucket_data_dir, chunk_ref)?;
-        remaining = write_resolved_chunk(
-            &bucket_data_dir,
-            source,
-            &final_destination,
-            &mut output,
-            remaining,
-            &resolved,
+    for chunk_ref in file_chunk_record.chunk_index_refs {
+        let resolved = resolve_chunk_ref(
+            copy_state.chunk_index_dir,
+            copy_state.bucket_data_dir,
+            chunk_ref,
         )?;
+        remaining = write_resolved_chunk(&mut copy_state, remaining, &resolved)?;
         if remaining == 0 {
             break;
         }
     }
 
     if remaining != 0
-        && let Some(continuation) = continuation
+        && let Some(continuation) = file_chunk_record.continuation
     {
-        let mut continuation_offset = continuation.table_offset + continuation.table_prefix_bytes;
-        while remaining != 0 {
-            let aux_ref = read_sharded_u64(file_chunk_index_dir, continuation_offset)?;
-            let resolved = resolve_aux_chunk_ref(&chunk_index_dir, &bucket_data_dir, aux_ref)?;
-            remaining = write_resolved_chunk(
-                &bucket_data_dir,
-                source,
-                &final_destination,
-                &mut output,
-                remaining,
-                &resolved,
-            )?;
-            continuation_offset += 8;
-        }
+        remaining = copy_continuation_blocks(
+            file_chunk_index_dir,
+            &mut copy_state,
+            remaining,
+            continuation,
+        )?;
     }
 
     if remaining != 0 {
@@ -119,18 +115,23 @@ pub fn copy_virtual_file(
     Ok(final_destination)
 }
 
+struct CopyState<'a> {
+    chunk_index_dir: &'a Path,
+    bucket_data_dir: &'a Path,
+    source: &'a VirtualPath,
+    final_destination: &'a Path,
+    output: &'a mut std::fs::File,
+}
+
 fn write_resolved_chunk(
-    bucket_data_dir: &Path,
-    source: &VirtualPath,
-    final_destination: &Path,
-    output: &mut std::fs::File,
+    copy_state: &mut CopyState<'_>,
     remaining: u64,
     resolved: &ResolvedChunkRef,
 ) -> Result<u64> {
     if resolved.index_entry.chunk_size != resolved.index_entry.original_size {
         bail!(
             "Unsupported transformed chunk in {}: chunk_size={} original_size={} flags=0x{:02X}",
-            source.render(),
+            copy_state.source.render(),
             resolved.index_entry.chunk_size,
             resolved.index_entry.original_size,
             resolved.flags,
@@ -138,7 +139,7 @@ fn write_resolved_chunk(
     }
 
     let chunk_bytes = read_bucket_chunk_bytes(
-        bucket_data_dir,
+        copy_state.bucket_data_dir,
         resolved.bucket_id,
         resolved.index_entry.bucket_offset,
         resolved.index_entry.chunk_size,
@@ -147,16 +148,113 @@ fn write_resolved_chunk(
     if checksum.as_slice() != resolved.index_entry.checksum {
         bail!(
             "Chunk checksum mismatch while copying {} from bucket {}",
-            source.render(),
+            copy_state.source.render(),
             resolved.bucket_id,
         );
     }
 
     let write_len = usize::try_from(remaining.min(u64::from(resolved.index_entry.original_size)))?;
-    output
+    copy_state
+        .output
         .write_all(&chunk_bytes[..write_len])
-        .wrap_err_with(|| format!("Failed to write {}", final_destination.display()))?;
+        .wrap_err_with(|| format!("Failed to write {}", copy_state.final_destination.display()))?;
     Ok(remaining - u64::try_from(write_len)?)
+}
+
+fn copy_continuation_blocks(
+    file_chunk_index_dir: &Path,
+    copy_state: &mut CopyState<'_>,
+    mut remaining: u64,
+    continuation: FileChunkContinuation,
+) -> Result<u64> {
+    let mut current_continuation = Some(continuation);
+    while remaining != 0 {
+        let Some(continuation) = current_continuation.take() else {
+            break;
+        };
+
+        let continuation_offset = continuation.table_offset + continuation.table_prefix_bytes;
+        if has_shard_at_offset(file_chunk_index_dir, continuation_offset) {
+            remaining = copy_file_chunk_continuation_block(
+                file_chunk_index_dir,
+                copy_state,
+                remaining,
+                continuation_offset,
+                &mut current_continuation,
+            )?;
+            continue;
+        }
+
+        if has_shard_at_offset(copy_state.chunk_index_dir, continuation_offset) {
+            remaining =
+                copy_chunk_index_descriptor_run(copy_state, remaining, continuation_offset)?;
+            continue;
+        }
+
+        bail!(
+            "Continuation target {} does not exist in {} or {}",
+            continuation_offset,
+            file_chunk_index_dir.display(),
+            copy_state.chunk_index_dir.display(),
+        );
+    }
+
+    Ok(remaining)
+}
+
+fn copy_file_chunk_continuation_block(
+    file_chunk_index_dir: &Path,
+    copy_state: &mut CopyState<'_>,
+    mut remaining: u64,
+    continuation_offset: u64,
+    current_continuation: &mut Option<FileChunkContinuation>,
+) -> Result<u64> {
+    let continuation_encoding =
+        detect_continuation_entry_encoding(file_chunk_index_dir, continuation_offset)?;
+    let mut entry_offset = continuation_offset;
+
+    loop {
+        let entry = read_continuation_chunk_ref_entry(
+            file_chunk_index_dir,
+            entry_offset,
+            continuation_encoding,
+        )?;
+        let resolved = resolve_aux_chunk_ref(
+            copy_state.chunk_index_dir,
+            copy_state.bucket_data_dir,
+            entry.chunk_ref,
+        )?;
+        remaining = write_resolved_chunk(copy_state, remaining, &resolved)?;
+        if remaining == 0 {
+            break;
+        }
+
+        entry_offset = entry.next_entry_offset;
+        if let Some(next_continuation) = entry.next_continuation {
+            *current_continuation = Some(next_continuation);
+            break;
+        }
+    }
+
+    Ok(remaining)
+}
+
+fn copy_chunk_index_descriptor_run(
+    copy_state: &mut CopyState<'_>,
+    mut remaining: u64,
+    mut chunk_ref: u64,
+) -> Result<u64> {
+    while remaining != 0 {
+        let resolved = resolve_chunk_ref(
+            copy_state.chunk_index_dir,
+            copy_state.bucket_data_dir,
+            chunk_ref,
+        )?;
+        remaining = write_resolved_chunk(copy_state, remaining, &resolved)?;
+        chunk_ref += 29;
+    }
+
+    Ok(remaining)
 }
 
 fn resolve_destination_path(

@@ -1,0 +1,7 @@
+- Large-file copy validation used the real sample backup at J:\nas-ds418j_1.hbk via the CLI session open/copy flow.
+- Observed continuation entry encodings in Config/file_chunk*.index: 8-byte BE refs; 6-byte BE refs with trailing 00 00; 4-byte BE refs with trailing 00 00 00 01.
+- Chained continuation markers can overlap the final entry: padded-u48 chains start 6 bytes into the slot; tagged-u32 chains start 4 bytes into the slot.
+- Continuation targets can resolve from either Config/file_chunk*.index tables or direct Pool/chunk_index sequential 29-byte descriptor runs.
+- Observed direct Pool/chunk_index run layouts: bucket in byte 0 + offset bytes 1..4 + trailing flag byte; and flags in byte 2 + bucket in byte 3 + offset bytes 4..7.
+- Auxiliary chunk refs can sometimes resolve directly from first-level layout_e fields without following a second-level pointer.
+- Real end-to-end copies verified in this repo: FHD1000.mov and FHD0001.mov.
