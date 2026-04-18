@@ -9,9 +9,10 @@ pub struct CacheCleanArgs;
 impl CacheCleanArgs {
     /// # Errors
     ///
-    /// This function does not return any errors.
+    /// This function will return an error if removing cache files fails.
     #[expect(clippy::unused_async)]
     pub async fn invoke(self) -> Result<()> {
+        crate::paths::clean_cache()?;
         Ok(())
     }
 }

@@ -1179,7 +1179,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "teamy-rust-cli"
+name = "teamy-hyper-backup-explorer"
 version = "0.1.0"
 dependencies = [
  "arbitrary",

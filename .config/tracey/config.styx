@@ -2,10 +2,9 @@
 @schema {id crate:tracey-config@1, cli tracey}
 
 specs (
-    // TODO(template): replace these spec ids when copying the template into a real project.
     {
-        name teamy-rust-cli-publishing-standards
-        source_url https://github.com/TeamDman/teamy-rust-cli
+        name teamy-hyper-backup-explorer-publishing-standards
+        source_url https://github.com/TeamDman/teamy-hyper-backup-explorer
         include (docs/spec/repo/**/*.md)
         impls (
             {
@@ -20,8 +19,8 @@ specs (
         )
     }
     {
-        name teamy-rust-cli-tool-standards
-        source_url https://github.com/TeamDman/teamy-rust-cli
+        name teamy-hyper-backup-explorer-tool-standards
+        source_url https://github.com/TeamDman/teamy-hyper-backup-explorer
         include (docs/spec/tools/**/*.md)
         impls (
             {
@@ -32,8 +31,8 @@ specs (
         )
     }
     {
-        name teamy-rust-cli-cli
-        source_url https://github.com/TeamDman/teamy-rust-cli
+        name teamy-hyper-backup-explorer-cli
+        source_url https://github.com/TeamDman/teamy-hyper-backup-explorer
         include (docs/spec/product/cli.md)
         impls (
             {

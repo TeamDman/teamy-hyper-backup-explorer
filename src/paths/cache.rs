@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use tracing::warn;
 
-/// The cache home directory for API responses.
+/// The application cache directory.
 /// This MUST NOT be used within functions outside of a top-level resolution function; any function relying on
 /// a [`CacheHome`] must take it as a parameter to ensure testing is straightforward.
 pub static CACHE_DIR: LazyLock<CacheHome> = LazyLock::new(|| match CacheHome::resolve() {
@@ -32,7 +32,6 @@ impl CacheHome {
         if let Ok(override_dir) = std::env::var(super::APP_CACHE_ENV_VAR) {
             return Ok(CacheHome(PathBuf::from(override_dir)));
         }
-        // TODO(template): replace the organization name below if the generated project uses a different owner.
         if let Some(project_dirs) = ProjectDirs::from("", "TeamDman", super::APP_CACHE_DIR_NAME) {
             Ok(CacheHome(project_dirs.cache_dir().to_path_buf()))
         } else {
@@ -49,7 +48,7 @@ impl std::ops::Deref for CacheHome {
     }
 }
 
-/// Clean the entire API response cache directory.
+/// Clean the entire application cache directory.
 ///
 /// # Errors
 ///
@@ -65,10 +64,13 @@ pub fn clean_cache() -> eyre::Result<CleanResult> {
     for entry in std::fs::read_dir(cache_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
             std::fs::remove_dir_all(&path)?;
-            result.entries_removed += 1;
+        } else {
+            std::fs::remove_file(&path)?;
         }
+        result.entries_removed += 1;
     }
 
     // Remove the cache directory itself if empty

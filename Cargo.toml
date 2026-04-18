@@ -1,16 +1,15 @@
 [package]
-# TODO(template): replace the package name, description, repository, documentation URL, and keywords in generated repositories.
-name = "teamy-rust-cli"
+name = "teamy-hyper-backup-explorer"
 version = "0.1.0"
 edition = "2024"
 authors = ["TeamDman"]
-description = "A template Rust CLI application"
+description = "A Rust CLI workbench for reverse engineering Synology Hyper Backup Explorer"
 license = "MPL-2.0"
 readme = "README.md"
-repository = "https://github.com/TeamDman/teamy-rust-cli"
-keywords = ["cli","template"]
+repository = "https://github.com/TeamDman/teamy-hyper-backup-explorer"
+keywords = ["synology", "hyper-backup", "backup", "explorer", "cli"]
 categories = ["command-line-utilities"]
-documentation = "https://github.com/TeamDman/teamy-rust-cli" # "https://docs.rs/crate/abc"
+documentation = "https://github.com/TeamDman/teamy-hyper-backup-explorer"
 
 [dependencies]
 arbitrary = { version = "1.4.1", features = ["derive"] }

@@ -1,44 +1,27 @@
-# Teamy Rust CLI
+# Teamy Hyper Backup Explorer
 
-<!-- TODO(template): replace this README with project-specific documentation after copying the template. -->
+[![crates.io](https://img.shields.io/crates/v/teamy-hyper-backup-explorer.svg)](https://crates.io/crates/teamy-hyper-backup-explorer)
+[![license](https://img.shields.io/crates/l/teamy-hyper-backup-explorer.svg)](https://crates.io/crates/teamy-hyper-backup-explorer)
 
-[![crates.io](https://img.shields.io/crates/v/teamy-rust-cli.svg)](https://crates.io/crates/teamy-rust-cli)
-[![license](https://img.shields.io/crates/l/teamy-rust-cli.svg)](https://crates.io/crates/teamy-rust-cli)
+![Teamy Hyper Backup Explorer demo](resources/main.png)
 
-![Teamy Rust CLI media demo](resources/main.png)
+`teamy-hyper-backup-explorer` is a Rust CLI workbench for reverse engineering Synology Hyper Backup Explorer and building a native replacement.
 
-Opinionated starting point for building small and medium Rust command line applications.
+The repository currently focuses on the shared CLI runtime, logging, profiler wiring, and path management needed before archive parsing commands are implemented.
 
-## What This Template Gives You
+## Current Command Surface
 
-This template exists to remove the repeated setup work for a new CLI project. It ships with:
+The bootstrap command surface exposes:
 
-- `figue` + `facet` based argument parsing
-- `--help` and `--version` support, including git revision in version output
-- structured logging to stderr with optional NDJSON log files
-- Windows app resources wired through `build.rs`
-- CLI roundtrip fuzz tests
-- tracey specification scaffolding under `.config/tracey` and `docs/spec`
-- PowerShell helpers for initializing a new repository and running the full quality gate
-
-## Quick Start
-
-Copy the template into another repository:
-
-```powershell
-./init-other-repo.ps1 ../my-new-cli
-```
-
-Then update the obvious placeholders in the destination repository:
-
-- package metadata in `Cargo.toml`
-- environment variable names in `src/paths/mod.rs`
-- repository URL in `src/lib.rs`
-- README text and examples
+- `home show`: print the resolved application home directory
+- `home open`: open the application home directory in the platform file manager
+- `cache show`: print the resolved cache directory
+- `cache open`: open the cache directory in the platform file manager
+- `cache clean`: remove the contents of the cache directory
 
 ## Example Usage
 
-Inspect the generated CLI surface:
+Inspect the current CLI surface:
 
 ```powershell
 cargo run -- --help
@@ -59,20 +42,16 @@ cargo run -- cache show
 Write structured logs to disk while still logging to stderr:
 
 ```powershell
-cargo run -- --log-file .\logs home show
+cargo run -- --log-file .\logs cache show
 ```
 
 ## Environment Variables
 
-<!-- TODO(template): replace the environment variable names below with project-specific names. -->
+The CLI currently recognizes these environment variables:
 
-The template currently recognizes these environment variables:
-
-- `APP_HOME_DIR`: overrides the resolved application home directory
-- `APP_CACHE_DIR`: overrides the resolved cache directory
+- `TEAMY_HYPER_BACKUP_EXPLORER_HOME_DIR`: overrides the resolved application home directory
+- `TEAMY_HYPER_BACKUP_EXPLORER_CACHE_DIR`: overrides the resolved cache directory
 - `RUST_LOG`: provides a tracing filter when `--log-filter` is not supplied
-
-These names are placeholders and should be renamed in the generated project.
 
 ## Quality Gate
 
@@ -87,10 +66,8 @@ That script runs formatting, clippy, build, tests, and local tracey validation.
 For Tracy profiling, run:
 
 ```powershell
-./run-tracing.ps1 home show
+./run-profiler.ps1 cache show
 ```
-
-<!-- TODO(template): update the example profiling command above to match the generated project's command surface. -->
 
 ## Repository Layout
 

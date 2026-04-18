@@ -1,8 +1,6 @@
 # Tool Standards
 
-<!-- TODO(template): replace the project name references in this spec after copying the template. -->
-
-This document translates the applicable command-line and logging standards into local tracey requirements for `teamy-rust-cli`.
+This document translates the applicable command-line and logging standards into local tracey requirements for `teamy-hyper-backup-explorer`.
 
 ## Command Line Interface
 

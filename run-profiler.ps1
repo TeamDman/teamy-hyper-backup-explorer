@@ -142,8 +142,7 @@ if (-not (Get-Command tracy-profiler.exe -ErrorAction SilentlyContinue)) {
 }
 
 if (-not $QueryArgs -or $QueryArgs.Count -eq 0) {
-	# TODO(template): replace the default traced command below to match the generated project's command surface.
-	$QueryArgs = @("home", "show")
+	$QueryArgs = @("cache", "show")
 }
 
 Write-Host "Capture: $capturePath"

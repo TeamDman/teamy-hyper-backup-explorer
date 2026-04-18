@@ -12,14 +12,14 @@ use facet::Facet;
 use figue::FigueBuiltins;
 use figue::{self as args};
 
-/// A demonstration command line utility.
+/// Bootstrap utilities for Teamy Hyper Backup Explorer.
 ///
-/// TODO(template): replace this top-level CLI description with the generated project's real behavior.
+/// The current scaffold focuses on logging, path resolution, and other runtime plumbing
+/// used while reverse engineering Synology Hyper Backup Explorer.
 ///
 /// Environment variables:
-/// TODO(template): replace the environment variable names below with project-specific names.
-/// - `APP_HOME_DIR` overrides the resolved application home directory.
-/// - `APP_CACHE_DIR` overrides the resolved cache directory.
+/// - `TEAMY_HYPER_BACKUP_EXPLORER_HOME_DIR` overrides the resolved application home directory.
+/// - `TEAMY_HYPER_BACKUP_EXPLORER_CACHE_DIR` overrides the resolved cache directory.
 /// - `RUST_LOG` provides a tracing filter when `--log-filter` is omitted.
 #[derive(Facet, Arbitrary, Debug)]
 pub struct Cli {
@@ -58,9 +58,7 @@ impl Cli {
     }
 }
 
-/// A demonstration command line utility.
-///
-/// TODO(template): replace these example command groups with the generated project's actual command surface.
+/// Bootstrap commands for local project directories.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 #[repr(u8)]
 pub enum Command {
