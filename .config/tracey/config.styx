@@ -1,0 +1,46 @@
+// repo[impl tracey.specification.present]
+@schema {id crate:tracey-config@1, cli tracey}
+
+specs (
+    // TODO(template): replace these spec ids when copying the template into a real project.
+    {
+        name teamy-rust-cli-publishing-standards
+        source_url https://github.com/TeamDman/teamy-rust-cli
+        include (docs/spec/repo/**/*.md)
+        impls (
+            {
+                name repo
+                include_plain (
+                    README.md
+                    Cargo.toml
+                    LICENSE
+                    .config/tracey/config.styx
+                )
+            }
+        )
+    }
+    {
+        name teamy-rust-cli-tool-standards
+        source_url https://github.com/TeamDman/teamy-rust-cli
+        include (docs/spec/tools/**/*.md)
+        impls (
+            {
+                name rust
+                include (src/**/*.rs)
+                test_include (tests/**/*.rs)
+            }
+        )
+    }
+    {
+        name teamy-rust-cli-cli
+        source_url https://github.com/TeamDman/teamy-rust-cli
+        include (docs/spec/product/cli.md)
+        impls (
+            {
+                name rust
+                include (src/**/*.rs)
+                test_include (tests/**/*.rs)
+            }
+        )
+    }
+)
