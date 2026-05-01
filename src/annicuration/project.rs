@@ -1,0 +1,931 @@
+use crate::hyper::VirtualPath;
+use crate::paths::AppHome;
+use chrono::Utc;
+use eyre::Context;
+use eyre::Result;
+use eyre::bail;
+use eyre::ensure;
+use serde::Deserialize;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::fmt::Write as FmtWrite;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::BufWriter;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+
+const PROJECT_CONFIG_FILE: &str = "project.json";
+const PROJECT_EVENTS_FILE: &str = "events.ndjson";
+const RECENT_PROJECTS_FILE: &str = "recent-projects.json";
+const INDICATED_DIR: &str = "indicated";
+const MANIFESTS_DIR: &str = "manifests";
+const LOGS_DIR: &str = "logs";
+const PROJECT_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_PREVIEW_CACHE_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_DECOMPRESSION_CONCURRENCY_LIMIT: usize = 2;
+const DEFAULT_MAX_RECENT_PROJECTS: usize = 20;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AnnicurationProjectConfig {
+    pub schema_version: u32,
+    pub name: String,
+    pub created_at: String,
+    pub last_active_backup: Option<PathBuf>,
+    pub recent_backups: Vec<PathBuf>,
+    pub indication_presets: Vec<String>,
+    pub decompress_indications: Vec<String>,
+    pub preview_cache_limit_bytes: usize,
+    pub decompression_concurrency_limit: usize,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecentProjectsFile {
+    pub recent_projects: Vec<RecentProjectEntry>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RecentProjectEntry {
+    pub path: PathBuf,
+    pub last_opened_at: String,
+}
+
+#[derive(Debug)]
+pub struct AnnicurationProject {
+    home: PathBuf,
+    config: AnnicurationProjectConfig,
+    event_log: EventLog,
+    projection: EventProjection,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProjectEvent {
+    ProjectCreated {
+        occurred_at: String,
+        schema_version: u32,
+        project_name: String,
+    },
+    BackupOpened {
+        occurred_at: String,
+        source_bkpi_path: PathBuf,
+    },
+    IndicationPresetAdded {
+        occurred_at: String,
+        indication: String,
+    },
+    IndicationPresetRemoved {
+        occurred_at: String,
+        indication: String,
+    },
+    DecompressIndicationAdded {
+        occurred_at: String,
+        indication: String,
+    },
+    DecompressIndicationRemoved {
+        occurred_at: String,
+        indication: String,
+    },
+    IndicationChanged {
+        occurred_at: String,
+        virtual_path: String,
+        indication: String,
+        polarity: IndicationPolarity,
+        source_bkpi_path: PathBuf,
+    },
+    EnsureDecompressed {
+        occurred_at: String,
+        virtual_path: String,
+        indication: String,
+        source_bkpi_path: PathBuf,
+        output_path: PathBuf,
+        bytes_copied: u64,
+    },
+    EnsureDecompressedFailed {
+        occurred_at: String,
+        virtual_path: String,
+        indication: String,
+        source_bkpi_path: PathBuf,
+        output_path: PathBuf,
+        error: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IndicationPolarity {
+    Applied,
+    Negated,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct EventProjection {
+    latest_indications: BTreeMap<String, BTreeMap<String, ProjectedIndication>>,
+    events_by_virtual_path: BTreeMap<String, Vec<ProjectEvent>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedIndication {
+    pub display_indication: String,
+    pub polarity: IndicationPolarity,
+    pub occurred_at: String,
+    pub source_bkpi_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsureDecompressedRequest {
+    pub virtual_path: VirtualPath,
+    pub indication: String,
+    pub output_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsureDecompressedOutcome {
+    pub virtual_path: VirtualPath,
+    pub indication: String,
+    pub output_path: PathBuf,
+    pub bytes_copied: u64,
+}
+
+#[derive(Debug)]
+pub struct EventLog {
+    path: PathBuf,
+    writer: BufWriter<File>,
+}
+
+#[derive(Debug)]
+pub struct EventWriteScope<'a> {
+    event_log: &'a mut EventLog,
+    pending: Vec<ProjectEvent>,
+}
+
+impl AnnicurationProjectConfig {
+    #[must_use]
+    pub fn default_for_home(home: &Path) -> Self {
+        Self {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            name: home
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("annicuration-project")
+                .to_string(),
+            created_at: now_timestamp(),
+            last_active_backup: None,
+            recent_backups: Vec::new(),
+            indication_presets: vec!["keep".to_string(), "skip".to_string(), "maybe".to_string()],
+            decompress_indications: vec!["keep".to_string()],
+            preview_cache_limit_bytes: DEFAULT_PREVIEW_CACHE_LIMIT_BYTES,
+            decompression_concurrency_limit: DEFAULT_DECOMPRESSION_CONCURRENCY_LIMIT,
+        }
+    }
+}
+
+impl AnnicurationProject {
+    /// # Errors
+    ///
+    /// This function will return an error if the project cannot be created, if
+    /// the directory is unsafe to initialize, or if default files cannot be written.
+    pub fn create(path: &Path) -> Result<Self> {
+        std::fs::create_dir_all(path)
+            .wrap_err_with(|| format!("Failed to create project directory {}", path.display()))?;
+        let home = canonicalize_existing_dir(path)?;
+        let config_path = home.join(PROJECT_CONFIG_FILE);
+        if config_path.exists() {
+            bail!("Project {} already has a project.json", home.display());
+        }
+        ensure_directory_is_empty_or_projectless(&home)?;
+        let config = AnnicurationProjectConfig::default_for_home(&home);
+        create_project_dirs(&home)?;
+        write_project_config(&config_path, &config)?;
+
+        let mut event_log = EventLog::open(home.join(PROJECT_EVENTS_FILE))?;
+        let created = ProjectEvent::ProjectCreated {
+            occurred_at: now_timestamp(),
+            schema_version: PROJECT_SCHEMA_VERSION,
+            project_name: config.name.clone(),
+        };
+        event_log.write_and_flush(&created)?;
+        let mut projection = EventProjection::default();
+        projection.apply(&created);
+
+        Ok(Self {
+            home,
+            config,
+            event_log,
+            projection,
+        })
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the project config or event log is
+    /// missing, malformed, or incompatible.
+    pub fn open(path: &Path) -> Result<Self> {
+        let home = canonicalize_existing_dir(path)?;
+        let config_path = home.join(PROJECT_CONFIG_FILE);
+        let config = read_project_config(&config_path)?;
+        ensure!(
+            config.schema_version == PROJECT_SCHEMA_VERSION,
+            "Unsupported project schema version {} in {}",
+            config.schema_version,
+            config_path.display()
+        );
+        validate_indication_list(&config.indication_presets)?;
+        validate_indication_list(&config.decompress_indications)?;
+        create_project_dirs(&home)?;
+
+        let events_path = home.join(PROJECT_EVENTS_FILE);
+        let events = read_events(&events_path)?;
+        let mut projection = EventProjection::default();
+        for event in &events {
+            projection.apply(event);
+        }
+        let event_log = EventLog::open(events_path)?;
+        Ok(Self {
+            home,
+            config,
+            event_log,
+            projection,
+        })
+    }
+
+    #[must_use]
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &AnnicurationProjectConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn projection(&self) -> &EventProjection {
+        &self.projection
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the event cannot be appended or flushed.
+    pub fn append_event(&mut self, event: &ProjectEvent) -> Result<()> {
+        self.event_log.write_and_flush(event)?;
+        self.projection.apply(event);
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if any event cannot be written or the
+    /// final flush fails.
+    pub fn append_events_scoped(
+        &mut self,
+        write_events: impl FnOnce(&mut EventWriteScope<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let events = self.event_log.write_scope(write_events)?;
+        for event in &events {
+            self.projection.apply(event);
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the backup path cannot be canonicalized
+    /// or if the project config/event log cannot be updated.
+    pub fn record_backup_opened(&mut self, bkpi_path: &Path) -> Result<PathBuf> {
+        let canonical = canonicalize_existing_file(bkpi_path)?;
+        self.config.last_active_backup = Some(canonical.clone());
+        upsert_recent_path(&mut self.config.recent_backups, canonical.clone());
+        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+        self.append_event(&ProjectEvent::BackupOpened {
+            occurred_at: now_timestamp(),
+            source_bkpi_path: canonical.clone(),
+        })?;
+        Ok(canonical)
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if `indication` is not a valid Windows
+    /// path segment, or if config/event persistence fails.
+    pub fn add_indication_preset(&mut self, indication: &str) -> Result<()> {
+        validate_indication(indication)?;
+        if contains_indication(&self.config.indication_presets, indication) {
+            return Ok(());
+        }
+        self.config.indication_presets.push(indication.to_string());
+        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+        self.append_event(&ProjectEvent::IndicationPresetAdded {
+            occurred_at: now_timestamp(),
+            indication: indication.to_string(),
+        })
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if persistence fails.
+    pub fn add_decompress_indication(&mut self, indication: &str) -> Result<()> {
+        validate_indication(indication)?;
+        if contains_indication(&self.config.decompress_indications, indication) {
+            return Ok(());
+        }
+        self.config
+            .decompress_indications
+            .push(indication.to_string());
+        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+        self.append_event(&ProjectEvent::DecompressIndicationAdded {
+            occurred_at: now_timestamp(),
+            indication: indication.to_string(),
+        })
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if event persistence fails.
+    pub fn change_indication(
+        &mut self,
+        virtual_path: &VirtualPath,
+        indication: &str,
+        polarity: IndicationPolarity,
+        source_bkpi_path: &Path,
+    ) -> Result<()> {
+        validate_indication(indication)?;
+        let source_bkpi_path = canonicalize_existing_file(source_bkpi_path)?;
+        self.append_event(&ProjectEvent::IndicationChanged {
+            occurred_at: now_timestamp(),
+            virtual_path: virtual_path.render(),
+            indication: indication.to_string(),
+            polarity,
+            source_bkpi_path,
+        })
+    }
+
+    #[must_use]
+    pub fn expected_output_path(&self, indication: &str, virtual_path: &VirtualPath) -> PathBuf {
+        let mut path = self.home.join(INDICATED_DIR).join(indication);
+        for component in virtual_path_components(virtual_path) {
+            path.push(escape_virtual_path_component(&component));
+        }
+        path
+    }
+
+    #[must_use]
+    pub fn missing_decompression_requests(
+        &self,
+        queued_or_running_outputs: &BTreeSet<PathBuf>,
+    ) -> Vec<EnsureDecompressedRequest> {
+        let decompress = self
+            .config
+            .decompress_indications
+            .iter()
+            .map(|indication| normalize_indication(indication))
+            .collect::<BTreeSet<_>>();
+        let mut requests = Vec::new();
+        for (virtual_path, indications) in self.projection.latest_indications() {
+            for projected in indications.values() {
+                if projected.polarity != IndicationPolarity::Applied {
+                    continue;
+                }
+                if !decompress.contains(&normalize_indication(&projected.display_indication)) {
+                    continue;
+                }
+                let Ok(path) = VirtualPath::default().resolve(virtual_path) else {
+                    continue;
+                };
+                let output_path = self.expected_output_path(&projected.display_indication, &path);
+                if output_path.exists() || queued_or_running_outputs.contains(&output_path) {
+                    continue;
+                }
+                requests.push(EnsureDecompressedRequest {
+                    virtual_path: path,
+                    indication: projected.display_indication.clone(),
+                    output_path,
+                });
+            }
+        }
+        requests
+    }
+}
+
+impl EventProjection {
+    #[must_use]
+    pub fn latest_indications(&self) -> &BTreeMap<String, BTreeMap<String, ProjectedIndication>> {
+        &self.latest_indications
+    }
+
+    #[must_use]
+    pub fn indications_for_path(
+        &self,
+        virtual_path: &VirtualPath,
+    ) -> Option<&BTreeMap<String, ProjectedIndication>> {
+        self.latest_indications.get(&virtual_path.render())
+    }
+
+    #[must_use]
+    pub fn events_for_path(&self, virtual_path: &VirtualPath) -> &[ProjectEvent] {
+        self.events_by_virtual_path
+            .get(&virtual_path.render())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn apply(&mut self, event: &ProjectEvent) {
+        if let ProjectEvent::IndicationChanged {
+            occurred_at,
+            virtual_path,
+            indication,
+            polarity,
+            source_bkpi_path,
+        } = event
+        {
+            self.latest_indications
+                .entry(virtual_path.clone())
+                .or_default()
+                .insert(
+                    normalize_indication(indication),
+                    ProjectedIndication {
+                        display_indication: indication.clone(),
+                        polarity: *polarity,
+                        occurred_at: occurred_at.clone(),
+                        source_bkpi_path: source_bkpi_path.clone(),
+                    },
+                );
+        }
+
+        if let Some(virtual_path) = event.virtual_path() {
+            self.events_by_virtual_path
+                .entry(virtual_path.to_string())
+                .or_default()
+                .push(event.clone());
+        }
+    }
+}
+
+impl ProjectEvent {
+    #[must_use]
+    pub fn virtual_path(&self) -> Option<&str> {
+        match self {
+            Self::IndicationChanged { virtual_path, .. }
+            | Self::EnsureDecompressed { virtual_path, .. }
+            | Self::EnsureDecompressedFailed { virtual_path, .. } => Some(virtual_path),
+            Self::ProjectCreated { .. }
+            | Self::BackupOpened { .. }
+            | Self::IndicationPresetAdded { .. }
+            | Self::IndicationPresetRemoved { .. }
+            | Self::DecompressIndicationAdded { .. }
+            | Self::DecompressIndicationRemoved { .. } => None,
+        }
+    }
+}
+
+impl EventLog {
+    /// # Errors
+    ///
+    /// This function will return an error if the log cannot be opened.
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .wrap_err_with(|| format!("Failed to open event log {}", path.display()))?;
+        Ok(Self {
+            path,
+            writer: BufWriter::new(file),
+        })
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the event cannot be serialized,
+    /// written, or flushed.
+    pub fn write_and_flush(&mut self, event: &ProjectEvent) -> Result<()> {
+        self.write_one(event)?;
+        self.flush()
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if a scoped write or flush fails.
+    pub fn write_scope(
+        &mut self,
+        write_events: impl FnOnce(&mut EventWriteScope<'_>) -> Result<()>,
+    ) -> Result<Vec<ProjectEvent>> {
+        let mut scope = EventWriteScope {
+            event_log: self,
+            pending: Vec::new(),
+        };
+        write_events(&mut scope)?;
+        scope.event_log.flush()?;
+        Ok(scope.pending)
+    }
+
+    fn write_one(&mut self, event: &ProjectEvent) -> Result<()> {
+        serde_json::to_writer(&mut self.writer, event)
+            .wrap_err_with(|| format!("Failed to serialize event for {}", self.path.display()))?;
+        self.writer
+            .write_all(b"\n")
+            .wrap_err_with(|| format!("Failed to write event newline to {}", self.path.display()))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.writer
+            .flush()
+            .wrap_err_with(|| format!("Failed to flush event log {}", self.path.display()))
+    }
+}
+
+impl EventWriteScope<'_> {
+    /// # Errors
+    ///
+    /// This function will return an error if the event cannot be appended.
+    pub fn write(&mut self, event: ProjectEvent) -> Result<()> {
+        self.event_log.write_one(&event)?;
+        self.pending.push(event);
+        Ok(())
+    }
+}
+
+/// # Errors
+///
+/// This function will return an error if recents cannot be read.
+pub fn read_recent_projects(app_home: &AppHome) -> Result<RecentProjectsFile> {
+    let path = app_home.file_path(RECENT_PROJECTS_FILE);
+    if !path.exists() {
+        return Ok(RecentProjectsFile::default());
+    }
+    let text = std::fs::read_to_string(&path)
+        .wrap_err_with(|| format!("Failed to read {}", path.display()))?;
+    serde_json::from_str(&text).wrap_err_with(|| format!("Failed to parse {}", path.display()))
+}
+
+/// # Errors
+///
+/// This function will return an error if the recents file cannot be written.
+pub fn record_recent_project(app_home: &AppHome, project_path: &Path) -> Result<()> {
+    app_home.ensure_dir()?;
+    let canonical = canonicalize_existing_dir(project_path)?;
+    let mut recents = read_recent_projects(app_home).unwrap_or_default();
+    recents
+        .recent_projects
+        .retain(|entry| entry.path != canonical);
+    recents.recent_projects.push(RecentProjectEntry {
+        path: canonical,
+        last_opened_at: now_timestamp(),
+    });
+    recents
+        .recent_projects
+        .sort_by(|left, right| right.last_opened_at.cmp(&left.last_opened_at));
+    recents
+        .recent_projects
+        .truncate(DEFAULT_MAX_RECENT_PROJECTS);
+    let path = app_home.file_path(RECENT_PROJECTS_FILE);
+    let text = serde_json::to_string_pretty(&recents)?;
+    std::fs::write(&path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
+}
+
+/// # Errors
+///
+/// This function will return an error if the path is not an existing file.
+pub fn canonicalize_existing_file(path: &Path) -> Result<PathBuf> {
+    let canonical = dunce::canonicalize(path)
+        .wrap_err_with(|| format!("Failed to canonicalize file {}", path.display()))?;
+    ensure!(canonical.is_file(), "{} is not a file", canonical.display());
+    Ok(canonical)
+}
+
+/// # Errors
+///
+/// This function will return an error if the path is not an existing directory.
+pub fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf> {
+    let canonical = dunce::canonicalize(path)
+        .wrap_err_with(|| format!("Failed to canonicalize directory {}", path.display()))?;
+    ensure!(
+        canonical.is_dir(),
+        "{} is not a directory",
+        canonical.display()
+    );
+    Ok(canonical)
+}
+
+/// # Errors
+///
+/// This function will return an error if the indication is not a valid Windows
+/// path segment for project output folders.
+pub fn validate_indication(indication: &str) -> Result<()> {
+    ensure!(!indication.trim().is_empty(), "Indication cannot be empty");
+    ensure!(
+        indication == indication.trim(),
+        "Indication cannot start or end with whitespace"
+    );
+    ensure!(
+        !indication.ends_with('.'),
+        "Indication cannot end with a dot"
+    );
+    ensure!(indication.len() <= 120, "Indication is too long");
+    for ch in indication.chars() {
+        ensure!(
+            !matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !ch.is_control(),
+            "Indication contains a character that is not valid in a Windows path segment: {ch:?}"
+        );
+    }
+    let upper = indication.to_ascii_uppercase();
+    ensure!(
+        !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            && !(upper.len() == 4
+                && (upper.starts_with("COM") || upper.starts_with("LPT"))
+                && upper.as_bytes()[3].is_ascii_digit()
+                && upper.as_bytes()[3] != b'0'),
+        "Indication cannot be a reserved Windows device name"
+    );
+    Ok(())
+}
+
+#[must_use]
+pub fn normalize_indication(indication: &str) -> String {
+    indication.to_lowercase()
+}
+
+#[must_use]
+pub fn escape_virtual_path_component(component: &str) -> String {
+    let mut escaped = String::new();
+    for byte in component.as_bytes() {
+        let ch = char::from(*byte);
+        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '.' | '-' | '_' | '(' | ')' | '&') {
+            escaped.push(ch);
+        } else {
+            escaped.push('%');
+            let _ = write!(escaped, "{byte:02X}");
+        }
+    }
+    while escaped.ends_with(' ') || escaped.ends_with('.') {
+        let Some(byte) = escaped.pop().map(|ch| ch as u8) else {
+            break;
+        };
+        let _ = write!(escaped, "%{byte:02X}");
+    }
+    if escaped.is_empty() {
+        return "%00".to_string();
+    }
+    let upper = escaped.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
+    {
+        format!("%{escaped}")
+    } else {
+        escaped
+    }
+}
+
+/// # Errors
+///
+/// This function will return an error if the source cannot be read from the
+/// backup or if the destination cannot be written.
+pub fn ensure_decompressed_output(
+    archive: &crate::hyper::BackupArchive,
+    request: &EnsureDecompressedRequest,
+) -> Result<EnsureDecompressedOutcome> {
+    if request.output_path.exists() {
+        return Ok(EnsureDecompressedOutcome {
+            virtual_path: request.virtual_path.clone(),
+            indication: request.indication.clone(),
+            output_path: request.output_path.clone(),
+            bytes_copied: 0,
+        });
+    }
+    if let Some(parent) = request.output_path.parent() {
+        std::fs::create_dir_all(parent)
+            .wrap_err_with(|| format!("Failed to create {}", parent.display()))?;
+    }
+    let bytes = archive.read_virtual_file_bytes(&request.virtual_path)?;
+    std::fs::write(&request.output_path, &bytes)
+        .wrap_err_with(|| format!("Failed to write {}", request.output_path.display()))?;
+    Ok(EnsureDecompressedOutcome {
+        virtual_path: request.virtual_path.clone(),
+        indication: request.indication.clone(),
+        output_path: request.output_path.clone(),
+        bytes_copied: u64::try_from(bytes.len())?,
+    })
+}
+
+fn validate_indication_list(indications: &[String]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for indication in indications {
+        validate_indication(indication)?;
+        let normalized = normalize_indication(indication);
+        ensure!(
+            seen.insert(normalized),
+            "Duplicate indication: {indication}"
+        );
+    }
+    Ok(())
+}
+
+fn contains_indication(indications: &[String], indication: &str) -> bool {
+    let needle = normalize_indication(indication);
+    indications
+        .iter()
+        .any(|existing| normalize_indication(existing) == needle)
+}
+
+fn upsert_recent_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    paths.retain(|existing| existing != &path);
+    paths.insert(0, path);
+    paths.truncate(DEFAULT_MAX_RECENT_PROJECTS);
+}
+
+fn create_project_dirs(home: &Path) -> Result<()> {
+    for directory in [INDICATED_DIR, MANIFESTS_DIR, LOGS_DIR] {
+        std::fs::create_dir_all(home.join(directory))
+            .wrap_err_with(|| format!("Failed to create project directory {directory}"))?;
+    }
+    Ok(())
+}
+
+fn ensure_directory_is_empty_or_projectless(home: &Path) -> Result<()> {
+    let mut entries = std::fs::read_dir(home)
+        .wrap_err_with(|| format!("Failed to enumerate {}", home.display()))?;
+    if entries.next().is_some() {
+        bail!("Project directory {} is not empty", home.display());
+    }
+    Ok(())
+}
+
+fn write_project_config(path: &Path, config: &AnnicurationProjectConfig) -> Result<()> {
+    validate_indication_list(&config.indication_presets)?;
+    validate_indication_list(&config.decompress_indications)?;
+    let text = serde_json::to_string_pretty(config)?;
+    std::fs::write(path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
+}
+
+fn read_project_config(path: &Path) -> Result<AnnicurationProjectConfig> {
+    let text = std::fs::read_to_string(path)
+        .wrap_err_with(|| format!("Failed to read project config {}", path.display()))?;
+    serde_json::from_str(&text)
+        .wrap_err_with(|| format!("Failed to parse project config {}", path.display()))
+}
+
+fn read_events(path: &Path) -> Result<Vec<ProjectEvent>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path).wrap_err_with(|| format!("Failed to open {}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut events = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line = line.wrap_err_with(|| {
+            format!("Failed to read line {} from {}", index + 1, path.display())
+        })?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let event = serde_json::from_str(&line)
+            .wrap_err_with(|| format!("Malformed event at {}:{}", path.display(), index + 1))?;
+        events.push(event);
+    }
+    Ok(events)
+}
+
+fn virtual_path_components(path: &VirtualPath) -> Vec<String> {
+    path.render()
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn now_timestamp() -> String {
+    Utc::now().to_rfc3339()
+}
+
+#[derive(Debug, Default)]
+pub struct DecompressionQueueProjection {
+    pending: VecDeque<EnsureDecompressedRequest>,
+    queued_outputs: BTreeSet<PathBuf>,
+}
+
+impl DecompressionQueueProjection {
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[must_use]
+    pub fn queued_outputs(&self) -> &BTreeSet<PathBuf> {
+        &self.queued_outputs
+    }
+
+    #[must_use]
+    pub fn pending_requests(&self) -> Vec<EnsureDecompressedRequest> {
+        self.pending.iter().cloned().collect()
+    }
+
+    pub fn enqueue_missing(
+        &mut self,
+        requests: impl IntoIterator<Item = EnsureDecompressedRequest>,
+    ) -> usize {
+        let mut added = 0;
+        for request in requests {
+            if self.queued_outputs.insert(request.output_path.clone()) {
+                self.pending.push_back(request);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    pub fn dequeue_output(&mut self, output_path: &Path) -> Option<EnsureDecompressedRequest> {
+        let index = self
+            .pending
+            .iter()
+            .position(|request| request.output_path == output_path)?;
+        let request = self.pending.remove(index)?;
+        self.queued_outputs.remove(&request.output_path);
+        Some(request)
+    }
+
+    pub fn pop_front(&mut self) -> Option<EnsureDecompressedRequest> {
+        let request = self.pending.pop_front()?;
+        self.queued_outputs.remove(&request.output_path);
+        Some(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn indication_validation_rejects_windows_invalid_names() {
+        assert!(validate_indication("Mom&Dad").is_ok());
+        assert!(validate_indication("scrapbook cover").is_ok());
+        assert!(validate_indication("print: 5x7").is_err());
+        assert!(validate_indication("CON").is_err());
+        assert!(validate_indication("trailing ").is_err());
+    }
+
+    #[test]
+    fn event_log_bails_on_malformed_lines() {
+        let dir = tempdir().expect("tempdir should work");
+        let events_path = dir.path().join(PROJECT_EVENTS_FILE);
+        std::fs::write(&events_path, "{ nope\n").expect("write should work");
+
+        let result = read_events(&events_path);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn project_create_writes_defaults_and_project_created_event() {
+        let dir = tempdir().expect("tempdir should work");
+        let project = AnnicurationProject::create(dir.path()).expect("project create should work");
+
+        assert_eq!(
+            project.config().indication_presets,
+            ["keep", "skip", "maybe"]
+        );
+        assert_eq!(project.config().decompress_indications, ["keep"]);
+        assert!(project.home().join(INDICATED_DIR).is_dir());
+        assert!(project.home().join(PROJECT_EVENTS_FILE).is_file());
+    }
+
+    #[test]
+    fn projection_tracks_latest_indication_by_case_insensitive_identity() {
+        let mut projection = EventProjection::default();
+        let source = PathBuf::from("C:/backup/SynologyHyperBackup.bkpi");
+        projection.apply(&ProjectEvent::IndicationChanged {
+            occurred_at: now_timestamp(),
+            virtual_path: "/photo.jpg".to_string(),
+            indication: "Keep".to_string(),
+            polarity: IndicationPolarity::Applied,
+            source_bkpi_path: source.clone(),
+        });
+        projection.apply(&ProjectEvent::IndicationChanged {
+            occurred_at: now_timestamp(),
+            virtual_path: "/photo.jpg".to_string(),
+            indication: "keep".to_string(),
+            polarity: IndicationPolarity::Negated,
+            source_bkpi_path: source,
+        });
+
+        let path = VirtualPath::default()
+            .resolve("/photo.jpg")
+            .expect("path should parse");
+        let projected = projection
+            .indications_for_path(&path)
+            .expect("path should have indications")
+            .get("keep")
+            .expect("keep should exist");
+
+        assert_eq!(projected.display_indication, "keep");
+        assert_eq!(projected.polarity, IndicationPolarity::Negated);
+    }
+}

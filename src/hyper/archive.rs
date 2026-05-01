@@ -229,6 +229,14 @@ impl BackupArchive {
     ) -> Result<PathBuf> {
         crate::hyper::extract::copy_virtual_file(self, source, destination.as_ref())
     }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the source file cannot be
+    /// resolved or if extraction into memory fails.
+    pub fn read_virtual_file_bytes(&self, source: &VirtualPath) -> Result<Vec<u8>> {
+        crate::hyper::extract::read_virtual_file_bytes(self, source)
+    }
 }
 
 impl BackupStatus {

@@ -3,11 +3,13 @@ pub mod facet_shape;
 pub mod global_args;
 pub mod home;
 pub mod open;
+pub mod ui;
 
 use crate::cli::cache::CacheArgs;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::home::HomeArgs;
 use crate::cli::open::OpenArgs;
+use crate::cli::ui::UiArgs;
 use arbitrary::Arbitrary;
 use eyre::Context;
 use facet::Facet;
@@ -70,6 +72,8 @@ pub enum Command {
     Home(HomeArgs),
     /// Open a backup in a read-only session.
     Open(OpenArgs),
+    /// Open a native UI for exploring a backup.
+    Ui(UiArgs),
 }
 
 impl Command {
@@ -81,6 +85,7 @@ impl Command {
             Command::Cache(args) => args.invoke().await,
             Command::Home(args) => args.invoke().await,
             Command::Open(args) => args.invoke().await,
+            Command::Ui(args) => args.invoke(),
         }
     }
 }

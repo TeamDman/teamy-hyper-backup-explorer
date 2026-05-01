@@ -52,8 +52,43 @@ pub fn copy_virtual_file(
         )
     })?;
 
+    write_virtual_file_to_writer(
+        archive,
+        source,
+        &entry,
+        &mut output,
+        &final_destination.display().to_string(),
+    )?;
+
+    Ok(final_destination)
+}
+
+/// # Errors
+///
+/// This function will return an error if the source entry cannot be resolved,
+/// if the file format requires unsupported transforms, or if reading fails.
+pub fn read_virtual_file_bytes(archive: &BackupArchive, source: &VirtualPath) -> Result<Vec<u8>> {
+    let entry = archive.resolve_entry(source)?;
+    if entry.kind != EntryKind::File {
+        bail!("{} is not a file", source.render());
+    }
+
+    let capacity = usize::try_from(entry.size)
+        .wrap_err_with(|| format!("{} is too large to buffer in memory", source.render()))?;
+    let mut output = Vec::with_capacity(capacity);
+    write_virtual_file_to_writer(archive, source, &entry, &mut output, "memory buffer")?;
+    Ok(output)
+}
+
+fn write_virtual_file_to_writer<W: Write>(
+    archive: &BackupArchive,
+    source: &VirtualPath,
+    entry: &crate::hyper::DirectoryEntry,
+    output: &mut W,
+    target_label: &str,
+) -> Result<u64> {
     if entry.size == 0 {
-        return Ok(final_destination);
+        return Ok(0);
     }
 
     let Some(off_virtual_file) = entry.off_virtual_file else {
@@ -78,8 +113,8 @@ pub fn copy_virtual_file(
         chunk_index_dir: &chunk_index_dir,
         bucket_data_dir: &bucket_data_dir,
         source,
-        final_destination: &final_destination,
-        output: &mut output,
+        target_label,
+        output,
     };
 
     for chunk_ref in file_chunk_record.chunk_index_refs {
@@ -118,19 +153,19 @@ pub fn copy_virtual_file(
         );
     }
 
-    Ok(final_destination)
+    Ok(entry.size)
 }
 
-struct CopyState<'a> {
+struct CopyState<'a, W: Write> {
     chunk_index_dir: &'a Path,
     bucket_data_dir: &'a Path,
     source: &'a VirtualPath,
-    final_destination: &'a Path,
-    output: &'a mut std::fs::File,
+    target_label: &'a str,
+    output: &'a mut W,
 }
 
-fn write_resolved_chunk(
-    copy_state: &mut CopyState<'_>,
+fn write_resolved_chunk<W: Write>(
+    copy_state: &mut CopyState<'_, W>,
     remaining: u64,
     resolved: &ResolvedChunkRef,
 ) -> Result<u64> {
@@ -165,13 +200,13 @@ fn write_resolved_chunk(
     copy_state
         .output
         .write_all(&chunk_bytes[..write_len])
-        .wrap_err_with(|| format!("Failed to write {}", copy_state.final_destination.display()))?;
+        .wrap_err_with(|| format!("Failed to write {}", copy_state.target_label))?;
     Ok(remaining - u64::try_from(write_len)?)
 }
 
-fn copy_continuation_blocks(
+fn copy_continuation_blocks<W: Write>(
     file_chunk_index_dir: &Path,
-    copy_state: &mut CopyState<'_>,
+    copy_state: &mut CopyState<'_, W>,
     mut remaining: u64,
     continuation: FileChunkContinuation,
 ) -> Result<u64> {
@@ -210,9 +245,9 @@ fn copy_continuation_blocks(
     Ok(remaining)
 }
 
-fn copy_file_chunk_continuation_block(
+fn copy_file_chunk_continuation_block<W: Write>(
     file_chunk_index_dir: &Path,
-    copy_state: &mut CopyState<'_>,
+    copy_state: &mut CopyState<'_, W>,
     mut remaining: u64,
     continuation_offset: u64,
     current_continuation: &mut Option<FileChunkContinuation>,
@@ -252,8 +287,8 @@ fn copy_file_chunk_continuation_block(
     Ok(remaining)
 }
 
-fn copy_chunk_index_descriptor_run(
-    copy_state: &mut CopyState<'_>,
+fn copy_chunk_index_descriptor_run<W: Write>(
+    copy_state: &mut CopyState<'_, W>,
     mut remaining: u64,
     mut chunk_ref: u64,
 ) -> Result<u64> {

@@ -42,4 +42,19 @@ specs (
             }
         )
     }
+    {
+        name teamy-hyper-backup-explorer-ui
+        source_url https://github.com/TeamDman/teamy-hyper-backup-explorer
+        include (docs/spec/product/ui.md)
+        impls (
+            {
+                name rust
+                include (
+                    src/cli/ui/**/*.rs
+                    src/ui/**/*.rs
+                )
+                test_include (tests/**/*.rs)
+            }
+        )
+    }
 )

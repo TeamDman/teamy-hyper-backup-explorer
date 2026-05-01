@@ -10,6 +10,7 @@ pub use archive::BackupArchive;
 pub use archive::BackupStatus;
 pub use archive::IndexDirectoryStatus;
 pub use extract::copy_virtual_file;
+pub use extract::read_virtual_file_bytes;
 pub use index::BucketIndexEntry;
 pub use index::ChunkIndexDescriptor;
 pub use index::FileChunkRecord;

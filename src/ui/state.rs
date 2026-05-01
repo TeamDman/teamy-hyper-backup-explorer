@@ -1,0 +1,502 @@
+use crate::hyper::BackupArchive;
+use crate::hyper::DirectoryEntry;
+use crate::hyper::EntryKind;
+use crate::hyper::VirtualPath;
+use crate::ui::preview::PreviewCache;
+use crate::ui::preview::PreviewWorkspaceState;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Default)]
+pub struct HyperBackupUiState {
+    backup_tree: BackupTreeState,
+    preview_cache: PreviewCache,
+    preview_workspace: PreviewWorkspaceState,
+}
+
+impl HyperBackupUiState {
+    #[must_use]
+    pub fn backup_tree(&self) -> &BackupTreeState {
+        &self.backup_tree
+    }
+
+    pub fn backup_tree_mut(&mut self) -> &mut BackupTreeState {
+        &mut self.backup_tree
+    }
+
+    #[must_use]
+    pub fn preview_cache(&self) -> &PreviewCache {
+        &self.preview_cache
+    }
+
+    pub fn preview_parts_mut(&mut self) -> (&mut PreviewWorkspaceState, &mut PreviewCache) {
+        (&mut self.preview_workspace, &mut self.preview_cache)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct BackupTreeState {
+    loaded_directories: BTreeMap<String, DirectoryLoadState>,
+    expanded_paths: BTreeSet<String>,
+    selected_entries: BTreeMap<String, SelectedEntry>,
+    selection_order: Vec<String>,
+    selection_anchor: Option<String>,
+    latest_selected: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum DirectoryLoadState {
+    Loaded(Vec<DirectoryEntry>),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectedEntry {
+    path: VirtualPath,
+    entry: DirectoryEntry,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SelectionRequest {
+    pub toggle: bool,
+    pub range: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisibleTreeEntry {
+    path: VirtualPath,
+    entry: DirectoryEntry,
+    depth: usize,
+}
+
+impl SelectedEntry {
+    #[must_use]
+    pub fn path(&self) -> &VirtualPath {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn entry(&self) -> &DirectoryEntry {
+        &self.entry
+    }
+}
+
+impl VisibleTreeEntry {
+    #[must_use]
+    pub fn path(&self) -> &VirtualPath {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn entry(&self) -> &DirectoryEntry {
+        &self.entry
+    }
+
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+}
+
+impl BackupTreeState {
+    pub fn ensure_loaded(&mut self, archive: &BackupArchive, path: &VirtualPath) -> bool {
+        self.ensure_loaded_with(path, |path| archive.list_directory(path))
+    }
+
+    // ui[impl tree.lazy-expansion]
+    pub fn ensure_loaded_with(
+        &mut self,
+        path: &VirtualPath,
+        loader: impl FnOnce(&VirtualPath) -> eyre::Result<Vec<DirectoryEntry>>,
+    ) -> bool {
+        let key = path.render();
+        if self.loaded_directories.contains_key(&key) {
+            return false;
+        }
+
+        let load_state = match loader(path) {
+            Ok(entries) => DirectoryLoadState::Loaded(entries),
+            Err(error) => DirectoryLoadState::Failed(error.to_string()),
+        };
+
+        self.loaded_directories.insert(key, load_state);
+        true
+    }
+
+    #[must_use]
+    pub fn load_error(&self, path: &VirtualPath) -> Option<&str> {
+        match self.loaded_directories.get(&path.render()) {
+            Some(DirectoryLoadState::Failed(error)) => Some(error.as_str()),
+            Some(DirectoryLoadState::Loaded(_)) | None => None,
+        }
+    }
+
+    // ui[impl tree.supports-selection]
+    // ui[impl tree.supports-discontinuous-multi-selection]
+    // ui[impl tree.supports-range-selection]
+    pub fn apply_selection(
+        &mut self,
+        path: &VirtualPath,
+        entry: &DirectoryEntry,
+        request: SelectionRequest,
+        visible_entries: &[VisibleTreeEntry],
+    ) {
+        let key = path.render();
+
+        if request.range {
+            self.select_range(path, visible_entries, request.toggle);
+            return;
+        }
+
+        if request.toggle {
+            if self.selected_entries.contains_key(&key) {
+                self.remove_selection(&key);
+            } else {
+                self.upsert_selection(path.clone(), entry.clone());
+                self.latest_selected = Some(key.clone());
+            }
+            self.selection_anchor = Some(key);
+            return;
+        }
+
+        self.clear_selection();
+        self.upsert_selection(path.clone(), entry.clone());
+        self.latest_selected = Some(key.clone());
+        self.selection_anchor = Some(key);
+    }
+
+    #[must_use]
+    pub fn most_recently_selected_entry(&self) -> Option<&SelectedEntry> {
+        self.latest_selected
+            .as_ref()
+            .and_then(|key| self.selected_entries.get(key))
+    }
+
+    #[must_use]
+    pub fn selected_entries(&self) -> Vec<SelectedEntry> {
+        self.selection_order
+            .iter()
+            .filter_map(|key| self.selected_entries.get(key).cloned())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn selection_count(&self) -> usize {
+        self.selected_entries.len()
+    }
+
+    #[must_use]
+    pub fn is_selected(&self, path: &VirtualPath) -> bool {
+        self.selected_entries.contains_key(&path.render())
+    }
+
+    #[must_use]
+    pub fn is_expanded(&self, path: &VirtualPath) -> bool {
+        path.render() == "/" || self.expanded_paths.contains(&path.render())
+    }
+
+    pub fn toggle_expanded(&mut self, archive: &BackupArchive, path: &VirtualPath) {
+        self.toggle_expanded_with(path, |path| archive.list_directory(path));
+    }
+
+    pub fn toggle_expanded_with(
+        &mut self,
+        path: &VirtualPath,
+        loader: impl FnOnce(&VirtualPath) -> eyre::Result<Vec<DirectoryEntry>>,
+    ) {
+        let key = path.render();
+        if key == "/" {
+            return;
+        }
+
+        if self.expanded_paths.remove(&key) {
+            return;
+        }
+
+        self.ensure_loaded_with(path, loader);
+        self.expanded_paths.insert(key);
+    }
+
+    #[must_use]
+    pub fn visible_entries(&self) -> Vec<VisibleTreeEntry> {
+        let mut visible_entries = Vec::new();
+        self.collect_visible_entries(&VirtualPath::default(), 0, &mut visible_entries);
+        visible_entries
+    }
+
+    fn collect_visible_entries(
+        &self,
+        path: &VirtualPath,
+        depth: usize,
+        visible_entries: &mut Vec<VisibleTreeEntry>,
+    ) {
+        let Some(DirectoryLoadState::Loaded(entries)) = self.loaded_directories.get(&path.render())
+        else {
+            return;
+        };
+
+        for entry in entries {
+            let child_path = path
+                .resolve(&entry.name)
+                .expect("directory entry names should resolve from their parent path");
+            visible_entries.push(VisibleTreeEntry {
+                path: child_path.clone(),
+                entry: entry.clone(),
+                depth,
+            });
+
+            if entry.kind == EntryKind::Directory && self.is_expanded(&child_path) {
+                self.collect_visible_entries(&child_path, depth + 1, visible_entries);
+            }
+        }
+    }
+
+    fn select_range(
+        &mut self,
+        clicked_path: &VirtualPath,
+        visible_entries: &[VisibleTreeEntry],
+        add_to_existing: bool,
+    ) {
+        let clicked_key = clicked_path.render();
+        let Some(clicked_index) = visible_entries
+            .iter()
+            .position(|visible_entry| visible_entry.path() == clicked_path)
+        else {
+            return;
+        };
+
+        let anchor_key = self
+            .selection_anchor
+            .clone()
+            .or_else(|| self.latest_selected.clone())
+            .unwrap_or_else(|| clicked_key.clone());
+        let anchor_index = visible_entries
+            .iter()
+            .position(|visible_entry| visible_entry.path().render() == anchor_key)
+            .unwrap_or(clicked_index);
+
+        let start = anchor_index.min(clicked_index);
+        let end = anchor_index.max(clicked_index);
+
+        if !add_to_existing {
+            self.clear_selection();
+        }
+
+        for visible_entry in &visible_entries[start..=end] {
+            self.upsert_selection(visible_entry.path().clone(), visible_entry.entry().clone());
+        }
+
+        self.latest_selected = Some(clicked_key);
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(anchor_key);
+        }
+    }
+
+    fn upsert_selection(&mut self, path: VirtualPath, entry: DirectoryEntry) {
+        let key = path.render();
+        if !self.selected_entries.contains_key(&key) {
+            self.selection_order.push(key.clone());
+        }
+        self.selected_entries
+            .insert(key, SelectedEntry { path, entry });
+    }
+
+    fn remove_selection(&mut self, key: &str) {
+        self.selected_entries.remove(key);
+        self.selection_order
+            .retain(|selected_key| selected_key != key);
+        if self.latest_selected.as_deref() == Some(key) {
+            self.latest_selected = self.selection_order.last().cloned();
+        }
+        if self.selection_anchor.as_deref() == Some(key) && self.selected_entries.is_empty() {
+            self.selection_anchor = None;
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected_entries.clear();
+        self.selection_order.clear();
+        self.latest_selected = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BackupTreeState;
+    use super::SelectionRequest;
+    use super::VisibleTreeEntry;
+    use crate::hyper::DirectoryEntry;
+    use crate::hyper::EntryKind;
+    use crate::hyper::VirtualPath;
+    use std::cell::Cell;
+
+    #[test]
+    fn backup_tree_state_loads_a_directory_only_once() {
+        let root = VirtualPath::default();
+        let load_count = Cell::new(0);
+        let mut state = BackupTreeState::default();
+
+        let first_load = state.ensure_loaded_with(&root, |_| {
+            load_count.set(load_count.get() + 1);
+            Ok(vec![directory_entry("share", EntryKind::Directory)])
+        });
+        let second_load = state.ensure_loaded_with(&root, |_| {
+            load_count.set(load_count.get() + 1);
+            Ok(vec![directory_entry("other", EntryKind::Directory)])
+        });
+
+        assert!(first_load);
+        assert!(!second_load);
+        assert_eq!(load_count.get(), 1);
+        assert_eq!(state.visible_entries().len(), 1);
+    }
+
+    #[test]
+    fn backup_tree_state_records_load_failures() {
+        let root = VirtualPath::default();
+        let mut state = BackupTreeState::default();
+
+        state.ensure_loaded_with(&root, |_| Err(eyre::eyre!("boom")));
+
+        assert_eq!(state.load_error(&root), Some("boom"));
+        assert!(state.visible_entries().is_empty());
+    }
+
+    #[test]
+    fn backup_tree_state_selects_nested_entries() {
+        let path = VirtualPath::default()
+            .resolve("/share/folder/movie.mkv")
+            .expect("nested path should resolve");
+        let mut state = BackupTreeState::default();
+        let entry = directory_entry("movie.mkv", EntryKind::File);
+        let visible_entries = vec![VisibleTreeEntry {
+            path: path.clone(),
+            entry: entry.clone(),
+            depth: 0,
+        }];
+
+        state.apply_selection(
+            &path,
+            &entry,
+            SelectionRequest {
+                toggle: false,
+                range: false,
+            },
+            &visible_entries,
+        );
+
+        let selected = state
+            .most_recently_selected_entry()
+            .expect("entry should be selected");
+        assert_eq!(selected.path().render(), "/share/folder/movie.mkv");
+        assert_eq!(selected.entry().name, "movie.mkv");
+        assert_eq!(selected.entry().kind, EntryKind::File);
+    }
+
+    #[test]
+    fn backup_tree_state_supports_discontinuous_multi_selection() {
+        let root = VirtualPath::default();
+        let mut state = BackupTreeState::default();
+        state.ensure_loaded_with(&root, |_| {
+            Ok(vec![
+                directory_entry("a.txt", EntryKind::File),
+                directory_entry("b.txt", EntryKind::File),
+                directory_entry("c.txt", EntryKind::File),
+            ])
+        });
+        let visible_entries = state.visible_entries();
+
+        state.apply_selection(
+            visible_entries[0].path(),
+            visible_entries[0].entry(),
+            SelectionRequest {
+                toggle: false,
+                range: false,
+            },
+            &visible_entries,
+        );
+        state.apply_selection(
+            visible_entries[2].path(),
+            visible_entries[2].entry(),
+            SelectionRequest {
+                toggle: true,
+                range: false,
+            },
+            &visible_entries,
+        );
+
+        let selected_paths = state
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.path().render())
+            .collect::<Vec<_>>();
+        assert_eq!(selected_paths, vec!["/a.txt", "/c.txt"]);
+        assert_eq!(
+            state
+                .most_recently_selected_entry()
+                .expect("latest entry should exist")
+                .path()
+                .render(),
+            "/c.txt"
+        );
+    }
+
+    #[test]
+    fn backup_tree_state_supports_shift_range_selection() {
+        let root = VirtualPath::default();
+        let mut state = BackupTreeState::default();
+        state.ensure_loaded_with(&root, |_| {
+            Ok(vec![
+                directory_entry("a.txt", EntryKind::File),
+                directory_entry("b.txt", EntryKind::File),
+                directory_entry("c.txt", EntryKind::File),
+                directory_entry("d.txt", EntryKind::File),
+            ])
+        });
+        let visible_entries = state.visible_entries();
+
+        state.apply_selection(
+            visible_entries[1].path(),
+            visible_entries[1].entry(),
+            SelectionRequest {
+                toggle: false,
+                range: false,
+            },
+            &visible_entries,
+        );
+        state.apply_selection(
+            visible_entries[3].path(),
+            visible_entries[3].entry(),
+            SelectionRequest {
+                toggle: false,
+                range: true,
+            },
+            &visible_entries,
+        );
+
+        let selected_paths = state
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.path().render())
+            .collect::<Vec<_>>();
+        assert_eq!(selected_paths, vec!["/b.txt", "/c.txt", "/d.txt"]);
+        assert_eq!(
+            state
+                .most_recently_selected_entry()
+                .expect("latest entry should exist")
+                .path()
+                .render(),
+            "/d.txt"
+        );
+    }
+
+    fn directory_entry(name: &str, kind: EntryKind) -> DirectoryEntry {
+        DirectoryEntry {
+            name: name.to_string(),
+            kind,
+            size: 0,
+            off_virtual_file: None,
+            name_id: None,
+        }
+    }
+}

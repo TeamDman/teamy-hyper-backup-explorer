@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use teamy_hyper_backup_explorer::hyper::BackupArchive;
 use teamy_hyper_backup_explorer::hyper::Session;
+use teamy_hyper_backup_explorer::hyper::VirtualPath;
 use tempfile::TempDir;
 
 #[test]
@@ -119,6 +120,22 @@ fn session_supports_copy() {
         std::fs::read(&destination).expect("copied file should exist"),
         b"hello world"
     );
+}
+
+#[test]
+fn backup_archive_reads_virtual_file_bytes() {
+    let fixture = TestBackupFixture::create();
+
+    let archive = BackupArchive::open(fixture.bkpi_path()).expect("fixture should open");
+    let source = VirtualPath::default()
+        .resolve("/video/README.txt")
+        .expect("path should resolve");
+
+    let bytes = archive
+        .read_virtual_file_bytes(&source)
+        .expect("virtual file bytes should load");
+
+    assert_eq!(bytes, b"hello world");
 }
 
 #[test]
