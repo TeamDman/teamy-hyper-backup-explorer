@@ -348,13 +348,13 @@ pub fn load_preview_result(
     }
 }
 
-fn is_previewable_image_name(name: &str) -> bool {
+pub fn is_previewable_image_name(name: &str) -> bool {
     name.rsplit_once('.')
         .map(|(_, extension)| extension)
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "bmp" | "cr2" | "gif" | "jpeg" | "jpg" | "png" | "webp"
+                "bmp" | "cr2" | "gif" | "jpeg" | "jpg" | "png" | "tif" | "tiff" | "webp"
             )
         })
 }
@@ -498,5 +498,11 @@ mod tests {
         assert!(cache.cached_bytes(&first).is_none());
         assert!(cache.cached_bytes(&second).is_some());
         assert!(cache.cached_bytes(&third).is_some());
+    }
+
+    #[test]
+    fn previewable_image_names_include_tiff_extensions() {
+        assert!(super::is_previewable_image_name("IMG0003.tif"));
+        assert!(super::is_previewable_image_name("IMG0003.TIFF"));
     }
 }

@@ -44,6 +44,7 @@ pub enum ContinuationEntryEncoding {
     BigEndianU48WithTrailingPadding,
     BigEndianU56WithTrailingZero,
     BigEndianU32WithTrailingOne,
+    BigEndianU32WithTrailingTwo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +463,21 @@ pub fn read_continuation_chunk_ref(
                 bytes[0], bytes[1], bytes[2], bytes[3],
             ])))
         }
+        ContinuationEntryEncoding::BigEndianU32WithTrailingTwo => {
+            if bytes[4] != 0 || bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 2 {
+                bail!(
+                    "Malformed tagged continuation entry at offset {global_offset}: trailing bytes are {:02X} {:02X} {:02X} {:02X}",
+                    bytes[4],
+                    bytes[5],
+                    bytes[6],
+                    bytes[7],
+                );
+            }
+
+            Ok(u64::from(u32::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ])))
+        }
     }
 }
 
@@ -485,7 +501,10 @@ pub fn read_continuation_chunk_ref_entry(
             read_u56_continuation_chunk_ref_entry(index_dir, global_offset)
         }
         ContinuationEntryEncoding::BigEndianU32WithTrailingOne => {
-            read_u32_continuation_chunk_ref_entry(index_dir, global_offset)
+            read_u32_continuation_chunk_ref_entry(index_dir, global_offset, 1)
+        }
+        ContinuationEntryEncoding::BigEndianU32WithTrailingTwo => {
+            read_u32_continuation_chunk_ref_entry(index_dir, global_offset, 2)
         }
     }
 }
@@ -572,11 +591,12 @@ fn read_u56_continuation_chunk_ref_entry(
 fn read_u32_continuation_chunk_ref_entry(
     index_dir: &Path,
     global_offset: u64,
+    terminal_tag: u8,
 ) -> Result<ContinuationChunkRefRead> {
     let bytes = read_sharded_bytes(index_dir, global_offset, 8)?;
     let chunk_ref = u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
 
-    if bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 1 {
+    if bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == terminal_tag {
         return Ok(ContinuationChunkRefRead {
             chunk_ref,
             next_entry_offset: global_offset + 8,
@@ -677,6 +697,22 @@ pub fn detect_continuation_entry_encoding(
         }
     }
 
+    if bytes[4] == 0
+        && bytes[5] == 0
+        && bytes[6] == 0
+        && bytes[7] == 2
+        && bytes[12] == 0
+        && bytes[13] == 0
+        && bytes[14] == 0
+        && bytes[15] == 2
+    {
+        let first_u32 = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let second_u32 = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if second_u32.checked_sub(first_u32) == Some(29) {
+            return Ok(ContinuationEntryEncoding::BigEndianU32WithTrailingTwo);
+        }
+    }
+
     bail!("Unsupported continuation table encoding at offset {table_offset}")
 }
 
@@ -704,6 +740,152 @@ fn parse_file_chunk_continuation(raw: u64) -> Option<FileChunkContinuation> {
 
 fn read_chunk_index_descriptor_bytes(chunk_index_dir: &Path, chunk_ref: u64) -> Result<Vec<u8>> {
     read_sharded_bytes(chunk_index_dir, chunk_ref, CHUNK_INDEX_DESCRIPTOR_LEN)
+}
+
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn format_resolved_branch(branch: &str, resolved: &ResolvedChunkRef) -> String {
+    format!(
+        "resolved_by={branch} bucket={}/{} bucket_off=0x{:X} chunk_size={} original_size={} flags=0x{:02X}",
+        resolved.bucket_segment_id,
+        resolved.bucket_id,
+        resolved.index_entry.bucket_offset,
+        resolved.index_entry.chunk_size,
+        resolved.index_entry.original_size,
+        resolved.flags,
+    )
+}
+
+/// # Errors
+///
+/// This function will return an error if the chunk descriptor bytes cannot be
+/// read from the sharded chunk-index files.
+pub fn explain_chunk_ref_resolution(
+    chunk_index_dir: &Path,
+    bucket_data_dir: &Path,
+    chunk_ref: u64,
+) -> Result<String> {
+    let first_level = read_chunk_index_descriptor_bytes(chunk_index_dir, chunk_ref)?;
+    let mut parts = vec![
+        format!("chunk_ref=0x{chunk_ref:X}"),
+        format!("first_level={}", format_hex_bytes(&first_level)),
+    ];
+
+    if let Some(resolved) = parse_segmented_aux_direct_descriptor(&first_level)
+        .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
+    {
+        parts.push(format_resolved_branch("first.segmented_aux_direct", &resolved));
+        return Ok(parts.join(" | "));
+    }
+
+    if let Some(resolved) =
+        parse_standard_descriptor(&first_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+    {
+        parts.push(format_resolved_branch("first.standard", &resolved));
+        return Ok(parts.join(" | "));
+    }
+
+    if let Some(resolved) = parse_direct_descriptor_run_layout(&first_level)
+        .and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+    {
+        parts.push(format_resolved_branch("first.direct_run", &resolved));
+        return Ok(parts.join(" | "));
+    }
+
+    if let Some(resolved) = parse_prefixed_direct_descriptor_run_layout(&first_level)
+        .and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+    {
+        parts.push(format_resolved_branch("first.prefixed_direct_run", &resolved));
+        return Ok(parts.join(" | "));
+    }
+
+    if let Some(resolved) =
+        parse_aux_second_level_layout_c(&first_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+    {
+        parts.push(format_resolved_branch("first.layout_c", &resolved));
+        return Ok(parts.join(" | "));
+    }
+
+    if let Some(resolved) =
+        parse_aux_second_level_layout_d(&first_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+    {
+        parts.push(format_resolved_branch("first.layout_d", &resolved));
+        return Ok(parts.join(" | "));
+    }
+
+    if let Some(resolved) =
+        parse_aux_second_level_layout_e(&first_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+    {
+        parts.push(format_resolved_branch("first.layout_e", &resolved));
+        return Ok(parts.join(" | "));
+    }
+
+    if let Some(second_level_ref) = parse_aux_indirect_descriptor_ref(&first_level) {
+        parts.push(format!("second_level_ref=0x{second_level_ref:X}"));
+        let second_level = read_chunk_index_descriptor_bytes(chunk_index_dir, second_level_ref)?;
+        parts.push(format!("second_level={}", format_hex_bytes(&second_level)));
+
+        if let Some(resolved) = parse_segmented_aux_direct_descriptor(&second_level)
+            .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
+        {
+            parts.push(format_resolved_branch("second.segmented_aux_direct", &resolved));
+            return Ok(parts.join(" | "));
+        }
+
+        if let Some(resolved) =
+            parse_standard_descriptor(&second_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+        {
+            parts.push(format_resolved_branch("second.standard", &resolved));
+            return Ok(parts.join(" | "));
+        }
+
+        if let Some(candidate) = parse_aux_second_level_layout_f(&second_level)
+            && candidate.1 < 0x40
+        {
+            parts.push(format!(
+                "resolved_by=second.layout_f_skip bucket={} index_off=0x{:X} flags=0x{:02X}",
+                candidate.0,
+                candidate.1,
+                candidate.2,
+            ));
+            return Ok(parts.join(" | "));
+        }
+
+        if let Some(resolved) =
+            parse_aux_second_level_layout_c(&second_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+        {
+            parts.push(format_resolved_branch("second.layout_c", &resolved));
+            return Ok(parts.join(" | "));
+        }
+
+        if let Some(resolved) =
+            parse_aux_second_level_layout_d(&second_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+        {
+            parts.push(format_resolved_branch("second.layout_d", &resolved));
+            return Ok(parts.join(" | "));
+        }
+
+        if let Some(resolved) =
+            parse_aux_second_level_layout_e(&second_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+        {
+            parts.push(format_resolved_branch("second.layout_e", &resolved));
+            return Ok(parts.join(" | "));
+        }
+
+        if let Some(resolved) = scan_bucket_entry_candidates(bucket_data_dir, &second_level) {
+            parts.push(format_resolved_branch("second.scan", &resolved));
+            return Ok(parts.join(" | "));
+        }
+    }
+
+    parts.push("resolved_by=unresolved".to_string());
+    Ok(parts.join(" | "))
 }
 
 fn parse_segmented_aux_direct_descriptor(raw: &[u8]) -> Option<BucketEntryCandidate> {
@@ -996,6 +1178,7 @@ mod tests {
     use super::parse_segmented_aux_direct_descriptor;
     use super::read_continuation_chunk_ref;
     use super::read_continuation_chunk_ref_entry;
+    use super::detect_continuation_entry_encoding;
     use super::resolve_aux_chunk_ref;
     use super::resolve_chunk_ref;
     use md5::Digest;
@@ -1198,6 +1381,40 @@ mod tests {
         )
         .expect("tagged u32 continuation should decode");
         assert_eq!(value, 0x0000_0000_8F79_06E1);
+    }
+
+    #[test]
+    fn continuation_entry_decodes_tagged_u32_with_trailing_two() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let shard = temp_dir.path().join("0.idx");
+        std::fs::write(&shard, [0x5B, 0xC4, 0xE8, 0xF3, 0x00, 0x00, 0x00, 0x02])
+            .expect("shard should write");
+
+        let value = read_continuation_chunk_ref(
+            temp_dir.path(),
+            0,
+            ContinuationEntryEncoding::BigEndianU32WithTrailingTwo,
+        )
+        .expect("tagged u32 continuation with trailing two should decode");
+        assert_eq!(value, 0x0000_0000_5BC4_E8F3);
+    }
+
+    #[test]
+    fn detects_tagged_u32_continuation_with_trailing_two() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let shard = temp_dir.path().join("0.idx");
+        std::fs::write(
+            &shard,
+            [
+                0x5B, 0xC4, 0xE8, 0xF3, 0x00, 0x00, 0x00, 0x02, 0x5B, 0xC4, 0xE9, 0x10, 0x00,
+                0x00, 0x00, 0x02,
+            ],
+        )
+        .expect("shard should write");
+
+        let encoding =
+            detect_continuation_entry_encoding(temp_dir.path(), 0).expect("encoding should detect");
+        assert_eq!(encoding, ContinuationEntryEncoding::BigEndianU32WithTrailingTwo);
     }
 
     #[test]

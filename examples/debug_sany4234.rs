@@ -1,9 +1,11 @@
 use eyre::Result;
 use teamy_hyper_backup_explorer::hyper::archive::BackupArchive;
 use teamy_hyper_backup_explorer::hyper::index::ChunkRefResolution;
+use teamy_hyper_backup_explorer::hyper::index::explain_chunk_ref_resolution;
 use teamy_hyper_backup_explorer::hyper::index::read_bucket_chunk_bytes;
 use teamy_hyper_backup_explorer::hyper::index::read_file_chunk_record;
 use teamy_hyper_backup_explorer::hyper::index::read_virtual_file_record;
+use teamy_hyper_backup_explorer::hyper::index::resolve_aux_chunk_ref;
 use teamy_hyper_backup_explorer::hyper::index::resolve_chunk_ref;
 use teamy_hyper_backup_explorer::hyper::vfs::VirtualPath;
 
@@ -13,6 +15,36 @@ fn hex_bytes(bytes: &[u8]) -> String {
         .map(|byte| format!("{byte:02X}"))
         .collect::<Vec<_>>()
         .join("-")
+}
+
+fn render_resolution(
+    label: &str,
+    resolution: Result<ChunkRefResolution>,
+    bucket_data_dir: &std::path::Path,
+) -> Result<String> {
+    match resolution? {
+        ChunkRefResolution::Skip => Ok(format!("{label}=SKIP")),
+        ChunkRefResolution::Data(resolved) => {
+            let bytes = read_bucket_chunk_bytes(
+                bucket_data_dir,
+                resolved.bucket_segment_id,
+                resolved.bucket_id,
+                resolved.index_entry.bucket_offset,
+                resolved.index_entry.chunk_size,
+            )?;
+            let head_len = 16.min(bytes.len());
+            Ok(format!(
+                "{label}=bucket={}/{} off=0x{:X} chunk_size={} original_size={} flags=0x{:02X} head={}",
+                resolved.bucket_segment_id,
+                resolved.bucket_id,
+                resolved.index_entry.bucket_offset,
+                resolved.index_entry.chunk_size,
+                resolved.index_entry.original_size,
+                resolved.flags,
+                hex_bytes(&bytes[..head_len]),
+            ))
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -59,6 +91,24 @@ fn main() -> Result<()> {
         .copied()
         .enumerate()
     {
+        if index < 3 {
+            let explanation =
+                explain_chunk_ref_resolution(&chunk_index_dir, &bucket_data_dir, chunk_ref)?;
+            let direct = render_resolution(
+                "direct",
+                resolve_chunk_ref(&chunk_index_dir, &bucket_data_dir, chunk_ref),
+                &bucket_data_dir,
+            )?;
+            let aux = render_resolution(
+                "aux",
+                resolve_aux_chunk_ref(&chunk_index_dir, &bucket_data_dir, chunk_ref),
+                &bucket_data_dir,
+            )?;
+            println!("    probe: {explanation}");
+            println!("    probe: {direct}");
+            println!("    probe: {aux}");
+        }
+
         let resolved = resolve_chunk_ref(&chunk_index_dir, &bucket_data_dir, chunk_ref)?;
         match resolved {
             ChunkRefResolution::Skip => {

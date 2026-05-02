@@ -11,8 +11,10 @@ use crate::hyper::VirtualPath;
 use crate::ui::preview::PreviewCache;
 use crate::ui::preview::PreviewCacheStats;
 use crate::ui::preview::PreviewLoadResult;
+use crate::ui::preview::is_previewable_image_name;
 use crate::ui::state::BackupTreeState;
 use crate::ui::state::HyperBackupUiState;
+use crate::ui::state::PreviewImageTransform;
 use crate::ui::state::PreviewWorkspaceState;
 use crate::ui::state::SelectedEntry;
 use crate::ui::state::SelectionRequest;
@@ -28,6 +30,7 @@ pub enum HyperBackupUiPane {
     Indications,
     IndicatedItems,
     ExtractionQueue,
+    FileTypes,
     Inspector,
 }
 
@@ -35,13 +38,61 @@ impl HyperBackupUiPane {
     fn title(&self) -> &'static str {
         match self {
             Self::BackupTree => "Backup Tree",
-            Self::PreviewWorkspace => "Preview Workspace",
+            Self::PreviewWorkspace => "Preview",
             Self::Indications => "Indications",
             Self::IndicatedItems => "Indicated Items",
             Self::ExtractionQueue => "Extraction Queue",
+            Self::FileTypes => "File Types",
             Self::Inspector => "Inspector",
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewDisplayTarget {
+    path: VirtualPath,
+    entry: DirectoryEntry,
+    source: PreviewDisplaySource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewDisplaySource {
+    Selection,
+    Hover,
+}
+
+impl PreviewDisplayTarget {
+    #[must_use]
+    pub fn new(path: VirtualPath, entry: DirectoryEntry, source: PreviewDisplaySource) -> Self {
+        Self { path, entry, source }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &VirtualPath {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn entry(&self) -> &DirectoryEntry {
+        &self.entry
+    }
+
+    #[must_use]
+    pub fn source(&self) -> PreviewDisplaySource {
+        self.source
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileTypeSummary {
+    pub total_files: u64,
+    pub rows: Vec<FileTypeSummaryRow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileTypeSummaryRow {
+    pub extension: String,
+    pub count: u64,
 }
 
 pub struct HyperBackupUiBehavior<'a> {
@@ -50,6 +101,11 @@ pub struct HyperBackupUiBehavior<'a> {
     project_config: Option<&'a AnnicurationProjectConfig>,
     projection: Option<&'a EventProjection>,
     queue_snapshot: Option<&'a DecompressionQueueSnapshot>,
+    preview_target: Option<&'a PreviewDisplayTarget>,
+    file_type_summary: Option<&'a FileTypeSummary>,
+    file_type_loading: bool,
+    file_type_error: Option<&'a str>,
+    backup_tree_flatten_loading: bool,
     actions: &'a mut Vec<HyperBackupUiAction>,
 }
 
@@ -60,6 +116,11 @@ impl<'a> HyperBackupUiBehavior<'a> {
         project_config: Option<&'a AnnicurationProjectConfig>,
         projection: Option<&'a EventProjection>,
         queue_snapshot: Option<&'a DecompressionQueueSnapshot>,
+        preview_target: Option<&'a PreviewDisplayTarget>,
+        file_type_summary: Option<&'a FileTypeSummary>,
+        file_type_loading: bool,
+        file_type_error: Option<&'a str>,
+        backup_tree_flatten_loading: bool,
         actions: &'a mut Vec<HyperBackupUiAction>,
     ) -> Self {
         Self {
@@ -68,6 +129,11 @@ impl<'a> HyperBackupUiBehavior<'a> {
             project_config,
             projection,
             queue_snapshot,
+            preview_target,
+            file_type_summary,
+            file_type_loading,
+            file_type_error,
+            backup_tree_flatten_loading,
             actions,
         }
     }
@@ -79,6 +145,10 @@ pub enum HyperBackupUiAction {
         path: VirtualPath,
         entry: DirectoryEntry,
         request: SelectionRequest,
+    },
+    HoverPreviewCandidate {
+        path: VirtualPath,
+        entry: DirectoryEntry,
     },
     ChangeIndication {
         virtual_paths: Vec<VirtualPath>,
@@ -127,7 +197,13 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
             // ui[impl layout.includes-backup-tree-pane]
             // ui[impl tree.rooted-at-virtual-root]
             HyperBackupUiPane::BackupTree => {
-                draw_backup_tree_pane(ui, self.archive, self.state.backup_tree_mut(), self.actions);
+                draw_backup_tree_pane(
+                    ui,
+                    self.archive,
+                    self.state.backup_tree_mut(),
+                    self.backup_tree_flatten_loading,
+                    self.actions,
+                );
             }
             // ui[impl layout.includes-preview-workspace-pane]
             HyperBackupUiPane::PreviewWorkspace => {
@@ -147,6 +223,7 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                 draw_preview_workspace_pane(
                     ui,
                     self.archive,
+                    self.preview_target,
                     latest_selection.as_ref(),
                     pending_selection_path.as_deref(),
                     &selected_entries,
@@ -161,13 +238,18 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                 self.projection,
                 self.actions,
             ),
-            HyperBackupUiPane::IndicatedItems => draw_indicated_items_pane(
-                ui,
-                self.archive,
-                self.state.backup_tree_mut(),
-                self.projection,
-                self.actions,
-            ),
+            HyperBackupUiPane::IndicatedItems => {
+                let (tree_state, indicated_items_flatten) =
+                    self.state.backup_tree_and_indicated_items_flatten_mut();
+                draw_indicated_items_pane(
+                    ui,
+                    self.archive,
+                    tree_state,
+                    self.projection,
+                    indicated_items_flatten,
+                    self.actions,
+                );
+            }
             // ui[impl layout.includes-queue-pane]
             HyperBackupUiPane::ExtractionQueue => {
                 draw_extraction_queue_pane(
@@ -177,13 +259,35 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                     self.actions,
                 );
             }
-            HyperBackupUiPane::Inspector => draw_inspector_pane(
-                ui,
-                self.archive,
-                self.state.backup_tree(),
-                self.state.preview_cache().stats(),
-                self.projection,
-            ),
+            HyperBackupUiPane::FileTypes => {
+                draw_file_types_pane(
+                    ui,
+                    self.file_type_summary,
+                    self.file_type_loading,
+                    self.file_type_error,
+                );
+            }
+            HyperBackupUiPane::Inspector => {
+                let preview_cache_stats = self.state.preview_cache().stats();
+                let pending_selection_path = self
+                    .state
+                    .backup_tree()
+                    .pending_selection_path()
+                    .map(ToOwned::to_owned);
+                let (backup_tree, preview_cache, preview_workspace) =
+                    self.state.backup_tree_preview_cache_and_workspace();
+                draw_inspector_pane(
+                    ui,
+                    self.archive,
+                    backup_tree,
+                    preview_workspace,
+                    self.preview_target,
+                    pending_selection_path.as_deref(),
+                    preview_cache,
+                    preview_cache_stats,
+                    self.projection,
+                )
+            }
         }
 
         egui_tiles::UiResponse::None
@@ -206,11 +310,12 @@ pub fn create_default_tree() -> egui_tiles::Tree<HyperBackupUiPane> {
     let indications = tiles.insert_pane(HyperBackupUiPane::Indications);
     let indicated_items = tiles.insert_pane(HyperBackupUiPane::IndicatedItems);
     let extraction_queue = tiles.insert_pane(HyperBackupUiPane::ExtractionQueue);
+    let file_types = tiles.insert_pane(HyperBackupUiPane::FileTypes);
     let inspector = tiles.insert_pane(HyperBackupUiPane::Inspector);
 
     let preview_column =
         tiles.insert_vertical_tile(vec![preview_workspace, indications, inspector]);
-    let right_column = tiles.insert_vertical_tile(vec![indicated_items, extraction_queue]);
+    let right_column = tiles.insert_vertical_tile(vec![indicated_items, extraction_queue, file_types]);
     let root = tiles.insert_horizontal_tile(vec![backup_tree, preview_column, right_column]);
 
     egui_tiles::Tree::new("teamy_hyper_backup_explorer_ui", root, tiles)
@@ -220,12 +325,28 @@ fn draw_backup_tree_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
     tree_state: &mut BackupTreeState,
+    flatten_loading: bool,
     actions: &mut Vec<HyperBackupUiAction>,
 ) {
     let root = VirtualPath::default();
 
-    ui.label("Virtual backup tree");
-    ui.label("Ctrl-click toggles items. Shift-click selects a visible range.");
+    ui.horizontal(|ui| {
+        let mut show_only_supported = tree_state.show_only_supported_items();
+        if ui
+            .checkbox(&mut show_only_supported, "Show only supported items")
+            .changed()
+        {
+            tree_state.set_show_only_supported_items(show_only_supported);
+        }
+        let mut flatten = tree_state.flatten_enabled();
+        if ui.checkbox(&mut flatten, "Flatten").changed() {
+            tree_state.set_flatten_enabled(flatten);
+        }
+        if flatten_loading {
+            ui.small("Discovering...");
+        }
+        ui.small("Ctrl-click toggles items. Shift-click selects a visible range.");
+    });
     ui.separator();
     tree_state.ensure_loaded(archive, &root);
 
@@ -242,9 +363,28 @@ fn draw_backup_tree_pane(
                 return;
             }
 
-            let visible_entries = tree_state.visible_entries();
+            let visible_entries = tree_state
+                .visible_entries()
+                .into_iter()
+                .filter(|visible_entry| {
+                    !tree_state.show_only_supported_items()
+                        || is_supported_tree_entry(visible_entry.entry())
+                })
+                .collect::<Vec<_>>();
             if visible_entries.is_empty() {
-                ui.label("No shares discovered yet.");
+                if tree_state.show_only_supported_items() {
+                    ui.label(if flatten_loading {
+                        "Discovering supported items..."
+                    } else {
+                        "No supported items discovered in the loaded tree yet."
+                    });
+                } else {
+                    ui.label(if flatten_loading {
+                        "Discovering entries..."
+                    } else {
+                        "No shares discovered yet."
+                    });
+                }
                 return;
             }
 
@@ -261,8 +401,6 @@ fn draw_extraction_queue_pane(
     queue_snapshot: Option<&DecompressionQueueSnapshot>,
     actions: &mut Vec<HyperBackupUiAction>,
 ) {
-    ui.label("Extraction queue");
-    ui.separator();
     let Some(snapshot) = queue_snapshot else {
         ui.label("Open a project to enable decompression queue controls.");
         return;
@@ -373,10 +511,9 @@ fn draw_indicated_items_pane(
     archive: &BackupArchive,
     tree_state: &mut BackupTreeState,
     projection: Option<&EventProjection>,
+    flatten: &mut bool,
     actions: &mut Vec<HyperBackupUiAction>,
 ) {
-    ui.label("Indicated items");
-    ui.separator();
     let Some(projection) = projection else {
         ui.label("Open a project to browse indicated items.");
         return;
@@ -388,6 +525,11 @@ fn draw_indicated_items_pane(
         return;
     }
 
+    ui.horizontal(|ui| {
+        ui.checkbox(flatten, "Flatten");
+    });
+    ui.separator();
+
     egui::ScrollArea::vertical()
         .id_salt("indicated_items_scroll")
         .auto_shrink([false, false])
@@ -396,7 +538,23 @@ fn draw_indicated_items_pane(
                 egui::CollapsingHeader::new(indication)
                     .default_open(true)
                     .show(ui, |ui| {
-                        draw_indicated_item_node(ui, archive, tree_state, &node, actions);
+                        if *flatten {
+                            let mut flattened_paths = Vec::new();
+                            collect_indicated_item_paths(&node, &mut flattened_paths);
+                            for path in flattened_paths {
+                                let label = path.render();
+                                draw_indicated_item_leaf(
+                                    ui,
+                                    archive,
+                                    tree_state,
+                                    &path,
+                                    &label,
+                                    actions,
+                                );
+                            }
+                        } else {
+                            draw_indicated_item_node(ui, archive, tree_state, &node, actions);
+                        }
                     });
             }
         });
@@ -464,26 +622,7 @@ fn draw_indicated_item_node(
 ) {
     for (name, child) in &node.children {
         if child.children.is_empty() && child.files.len() == 1 {
-            let path = &child.files[0];
-            let selected = tree_state.is_selected(path);
-            let pending = tree_state.is_pending_selection(path);
-            let button = egui::Button::new(name).selected(selected).fill(if pending {
-                ui.visuals().warn_fg_color.gamma_multiply(0.18)
-            } else {
-                egui::Color32::TRANSPARENT
-            });
-            if ui.add(button).clicked()
-                && let Ok(entry) = archive.resolve_entry(path)
-            {
-                actions.push(HyperBackupUiAction::RequestSelection {
-                    path: path.clone(),
-                    entry,
-                    request: SelectionRequest {
-                        toggle: false,
-                        range: false,
-                    },
-                });
-            }
+            draw_indicated_item_leaf(ui, archive, tree_state, &child.files[0], name, actions);
             continue;
         }
 
@@ -493,31 +632,115 @@ fn draw_indicated_item_node(
     }
 }
 
+fn collect_indicated_item_paths(node: &IndicatedItemNode, paths: &mut Vec<VirtualPath>) {
+    paths.extend(node.files.iter().cloned());
+    for child in node.children.values() {
+        collect_indicated_item_paths(child, paths);
+    }
+}
+
+fn draw_indicated_item_leaf(
+    ui: &mut egui::Ui,
+    archive: &BackupArchive,
+    tree_state: &mut BackupTreeState,
+    path: &VirtualPath,
+    label: &str,
+    actions: &mut Vec<HyperBackupUiAction>,
+) {
+    let selected = tree_state.is_selected(path);
+    let pending = tree_state.is_pending_selection(path);
+    let button = egui::Button::new(label).selected(selected).fill(if pending {
+        ui.visuals().warn_fg_color.gamma_multiply(0.18)
+    } else {
+        egui::Color32::TRANSPARENT
+    });
+    let response = ui.add(button);
+    if response.hovered()
+        && let Ok(entry) = archive.resolve_entry(path)
+        && entry.kind == EntryKind::File
+    {
+        actions.push(HyperBackupUiAction::HoverPreviewCandidate {
+            path: path.clone(),
+            entry: entry.clone(),
+        });
+    }
+    if response.clicked()
+        && let Ok(entry) = archive.resolve_entry(path)
+    {
+        actions.push(HyperBackupUiAction::RequestSelection {
+            path: path.clone(),
+            entry,
+            request: SelectionRequest {
+                toggle: false,
+                range: false,
+            },
+        });
+    }
+}
+
 fn draw_preview_workspace_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
+    preview_target: Option<&PreviewDisplayTarget>,
     latest_selection: Option<&SelectedEntry>,
     pending_selection_path: Option<&str>,
     selected_entries: &[SelectedEntry],
     preview_cache: &mut PreviewCache,
     preview_workspace: &mut PreviewWorkspaceState,
 ) {
-    ui.label("Preview workspace");
-    ui.separator();
-
-    ui.monospace(format!("selected items: {}", selected_entries.len()));
+    ui.horizontal(|ui| {
+        ui.monospace(format!("selected items: {}", selected_entries.len()));
+        let debug_info = render_preview_debug_info(
+            archive,
+            preview_target,
+            latest_selection,
+            pending_selection_path,
+            selected_entries,
+            preview_cache,
+        );
+        let copy_enabled = !selected_entries.is_empty() || pending_selection_path.is_some();
+        if ui
+            .add_enabled(copy_enabled, egui::Button::new("Copy"))
+            .on_hover_text("Copy preview debug info to the clipboard.")
+            .clicked()
+        {
+            ui.ctx().copy_text(debug_info);
+        }
+    });
     ui.add_space(6.0);
 
     // ui[impl preview.shows-most-recent-selection]
     ui.group(|ui| {
         ui.set_min_height(260.0);
-        ui.label("Focused preview");
-        ui.label("This follows the most recently selected item.");
-        if let Some(pending_selection_path) = pending_selection_path {
+        if let Some(preview_target) = preview_target {
+            let title = match preview_target.source() {
+                PreviewDisplaySource::Selection => "Focused preview",
+                PreviewDisplaySource::Hover => "Hover preview",
+            };
+            ui.label(title);
+            ui.monospace(preview_target.path().render());
+        } else {
+            ui.label("Focused preview");
+        }
+        if preview_target.is_none_or(|target| target.source() == PreviewDisplaySource::Selection)
+            && let Some(pending_selection_path) = pending_selection_path
+        {
             ui.small(format!("Loading preview for {pending_selection_path}"));
         }
-        if let Some(selection) = latest_selection {
+        if preview_target.is_none() && let Some(selection) = latest_selection {
             ui.monospace(selection.path().render());
+        }
+        if let Some(preview_target) = preview_target {
+            ui.separator();
+            draw_preview_contents(
+                ui,
+                archive,
+                preview_cache,
+                preview_workspace,
+                preview_target.path(),
+                preview_target.entry(),
+            );
+        } else if let Some(selection) = latest_selection {
             ui.separator();
             draw_preview_contents(
                 ui,
@@ -552,6 +775,76 @@ fn draw_preview_workspace_pane(
     }
 }
 
+fn render_preview_debug_info(
+    archive: &BackupArchive,
+    preview_target: Option<&PreviewDisplayTarget>,
+    latest_selection: Option<&SelectedEntry>,
+    pending_selection_path: Option<&str>,
+    selected_entries: &[SelectedEntry],
+    preview_cache: &mut PreviewCache,
+) -> String {
+    let mut lines = vec![format!("bkpi: {}", archive.bkpi_path().display())];
+
+    if let Some(selection) = latest_selection {
+        lines.push(format!("focused path: {}", selection.path().render()));
+        lines.push(format!("focused kind: {:?}", selection.entry().kind));
+        lines.push(format!("focused size: {}", selection.entry().size));
+    } else {
+        lines.push("focused path: <none>".to_string());
+    }
+
+    if let Some(preview_target) = preview_target {
+        lines.push(format!("displayed path: {}", preview_target.path().render()));
+        lines.push(format!("displayed source: {:?}", preview_target.source()));
+    }
+
+    if let Some(pending_selection_path) = pending_selection_path {
+        lines.push(format!("pending path: {pending_selection_path}"));
+    }
+
+    lines.push(format!("selected count: {}", selected_entries.len()));
+    for selected_entry in selected_entries {
+        lines.push(format!("selected path: {}", selected_entry.path().render()));
+    }
+
+    if let Some(preview_path) = preview_target
+        .map(PreviewDisplayTarget::path)
+        .or_else(|| latest_selection.map(SelectedEntry::path))
+    {
+        match preview_cache.cached_result(preview_path) {
+            Some(PreviewLoadResult::Directory) => {
+                lines.push("preview result: directory".to_string());
+            }
+            Some(PreviewLoadResult::UnsupportedType(reason)) => {
+                lines.push("preview result: unsupported".to_string());
+                lines.push(format!("preview message: {reason}"));
+            }
+            Some(PreviewLoadResult::TooLarge { size, max_size }) => {
+                lines.push("preview result: too_large".to_string());
+                lines.push(format!("preview size: {size}"));
+                lines.push(format!("preview max_size: {max_size}"));
+            }
+            Some(PreviewLoadResult::Error(error)) => {
+                lines.push("preview result: error".to_string());
+                lines.push(format!("preview message: {error}"));
+            }
+            Some(PreviewLoadResult::Image(image)) => {
+                lines.push("preview result: image".to_string());
+                lines.push(format!(
+                    "preview image_size: {}x{}",
+                    image.image_size[0], image.image_size[1]
+                ));
+                lines.push(format!("preview byte_len: {}", image.byte_len));
+            }
+            None => {
+                lines.push("preview result: pending_or_not_loaded".to_string());
+            }
+        }
+    }
+
+    lines.join("\n")
+}
+
 fn draw_indications_pane(
     ui: &mut egui::Ui,
     selected_entries: &[SelectedEntry],
@@ -559,8 +852,6 @@ fn draw_indications_pane(
     projection: Option<&EventProjection>,
     actions: &mut Vec<HyperBackupUiAction>,
 ) {
-    ui.label("Indications");
-    ui.separator();
     draw_indication_controls(ui, selected_entries, project_config, projection, actions);
 }
 
@@ -568,59 +859,170 @@ fn draw_inspector_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
     tree_state: &BackupTreeState,
+    preview_workspace: &PreviewWorkspaceState,
+    preview_target: Option<&PreviewDisplayTarget>,
+    pending_selection_path: Option<&str>,
+    preview_cache: &mut PreviewCache,
     preview_cache_stats: PreviewCacheStats,
     projection: Option<&EventProjection>,
 ) {
     let selected_entries = tree_state.selected_entries();
 
-    ui.label("Inspector");
-    ui.separator();
-    ui.monospace(format!("bkpi: {}", archive.bkpi_path().display()));
-    ui.monospace(format!("backup root: {}", archive.backup_root().display()));
+    egui::ScrollArea::vertical()
+        .id_salt("inspector_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.monospace(format!("bkpi: {}", archive.bkpi_path().display()));
+            ui.monospace(format!("backup root: {}", archive.backup_root().display()));
 
-    ui.separator();
-    ui.monospace(format!("selected count: {}", tree_state.selection_count()));
-    if let Some(selected_entry) = tree_state.most_recently_selected_entry() {
-        ui.label("Most recent selection");
-        ui.monospace(format!("path: {}", selected_entry.path().render()));
-        ui.monospace(format!("kind: {:?}", selected_entry.entry().kind));
-        ui.monospace(format!("size: {}", selected_entry.entry().size));
-        if let Some(off_virtual_file) = selected_entry.entry().off_virtual_file {
-            ui.monospace(format!("off_virtual_file: {off_virtual_file}"));
-        }
-        if let Some(projection) = projection {
             ui.separator();
-            ui.label("Indications");
-            draw_projected_indications(ui, projection.indications_for_path(selected_entry.path()));
-        }
-    } else {
-        ui.label("No file or directory selected yet.");
-    }
-
-    if !selected_entries.is_empty() {
-        ui.separator();
-        ui.label("Current selection");
-        egui::ScrollArea::vertical()
-            .id_salt("inspector_current_selection_scroll")
-            .max_height(120.0)
-            .show(ui, |ui| {
-                for selected_entry in &selected_entries {
-                    ui.monospace(selected_entry.path().render());
+            ui.monospace(format!("selected count: {}", tree_state.selection_count()));
+            if let Some(selected_entry) = tree_state.most_recently_selected_entry() {
+                ui.label("Most recent selection");
+                ui.monospace(format!("path: {}", selected_entry.path().render()));
+                ui.monospace(format!("kind: {:?}", selected_entry.entry().kind));
+                ui.monospace(format!("size: {}", selected_entry.entry().size));
+                if let Some(off_virtual_file) = selected_entry.entry().off_virtual_file {
+                    ui.monospace(format!("off_virtual_file: {off_virtual_file}"));
                 }
-            });
+                if let Some(projection) = projection {
+                    ui.separator();
+                    ui.label("Indications");
+                    draw_projected_indications(
+                        ui,
+                        projection.indications_for_path(selected_entry.path()),
+                    );
+                }
+            } else {
+                ui.label("No file or directory selected yet.");
+            }
+
+            ui.separator();
+            draw_preview_inspector_section(
+                ui,
+                preview_workspace,
+                preview_target,
+                pending_selection_path,
+                preview_cache,
+            );
+
+            if !selected_entries.is_empty() {
+                ui.separator();
+                ui.label("Current selection");
+                egui::ScrollArea::vertical()
+                    .id_salt("inspector_current_selection_scroll")
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        for selected_entry in &selected_entries {
+                            ui.monospace(selected_entry.path().render());
+                        }
+                    });
+            }
+
+            ui.separator();
+            ui.label("Preview cache");
+            ui.monospace(format!("entries: {}", preview_cache_stats.entry_count));
+            ui.monospace(format!(
+                "used bytes: {} / {}",
+                preview_cache_stats.used_bytes, preview_cache_stats.max_cache_bytes
+            ));
+            ui.monospace(format!(
+                "max preview file bytes: {}",
+                preview_cache_stats.max_preview_file_bytes
+            ));
+        });
+}
+
+fn draw_preview_inspector_section(
+    ui: &mut egui::Ui,
+    preview_workspace: &PreviewWorkspaceState,
+    preview_target: Option<&PreviewDisplayTarget>,
+    pending_selection_path: Option<&str>,
+    preview_cache: &mut PreviewCache,
+) {
+    ui.label("Preview details");
+    if let Some(preview_target) = preview_target {
+        ui.monospace(format!("path: {}", preview_target.path().render()));
+        ui.monospace(format!("source: {:?}", preview_target.source()));
+        ui.monospace(format!("kind: {:?}", preview_target.entry().kind));
+        ui.monospace(format!("size: {}", preview_target.entry().size));
+        if let Some(pending_selection_path) = pending_selection_path {
+            ui.monospace(format!("pending path: {pending_selection_path}"));
+        }
+        match preview_cache.cached_result(preview_target.path()) {
+            Some(PreviewLoadResult::Directory) => {
+                ui.monospace("preview result: directory");
+            }
+            Some(PreviewLoadResult::UnsupportedType(reason)) => {
+                ui.monospace("preview result: unsupported");
+                ui.label(reason);
+            }
+            Some(PreviewLoadResult::TooLarge { size, max_size }) => {
+                ui.monospace("preview result: too large");
+                ui.monospace(format!("size: {size}"));
+                ui.monospace(format!("max size: {max_size}"));
+            }
+            Some(PreviewLoadResult::Error(error)) => {
+                ui.monospace("preview result: error");
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            Some(PreviewLoadResult::Image(image)) => {
+                ui.monospace("preview result: image");
+                ui.monospace(format!("zoom: {:.0}%", preview_workspace.zoom_factor() * 100.0));
+                ui.monospace(format!(
+                    "image size: {} x {} px",
+                    image.image_size[0], image.image_size[1]
+                ));
+                ui.monospace(format!("cached bytes: {}", image.byte_len));
+                ui.small("Scroll to zoom. Drag with left mouse to pan.");
+            }
+            None => {
+                ui.monospace("preview result: pending_or_not_loaded");
+            }
+        }
+    } else if let Some(pending_selection_path) = pending_selection_path {
+        ui.monospace(format!("pending path: {pending_selection_path}"));
+        ui.label("Preview is still being prepared.");
+    } else if let Some(focused_path) = preview_workspace.focused_path() {
+        ui.monospace(format!("last focused path: {focused_path}"));
+        ui.label("Hover a cached file or select a file to inspect its preview details.");
+    } else {
+        ui.label("Hover a cached file or select a file to inspect its preview details.");
+    }
+}
+
+fn draw_file_types_pane(
+    ui: &mut egui::Ui,
+    file_type_summary: Option<&FileTypeSummary>,
+    file_type_loading: bool,
+    file_type_error: Option<&str>,
+) {
+    if let Some(error) = file_type_error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+        return;
     }
 
+    let Some(file_type_summary) = file_type_summary else {
+        ui.label("Scanning file types...");
+        return;
+    };
+
+    if file_type_loading {
+        ui.small("Scanning file types...");
+    }
+    ui.monospace(format!("files: {}", file_type_summary.total_files));
     ui.separator();
-    ui.label("Preview cache");
-    ui.monospace(format!("entries: {}", preview_cache_stats.entry_count));
-    ui.monospace(format!(
-        "used bytes: {} / {}",
-        preview_cache_stats.used_bytes, preview_cache_stats.max_cache_bytes
-    ));
-    ui.monospace(format!(
-        "max preview file bytes: {}",
-        preview_cache_stats.max_preview_file_bytes
-    ));
+    egui::ScrollArea::vertical()
+        .id_salt("file_types_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for row in &file_type_summary.rows {
+                ui.horizontal(|ui| {
+                    ui.monospace(format!("{:>8}", row.count));
+                    ui.label(&row.extension);
+                });
+            }
+        });
 }
 
 fn draw_indication_controls(
@@ -846,6 +1248,13 @@ fn draw_tree_row(
                 request: selection_request,
             });
         }
+
+        if response.hovered() && visible_entry.entry().kind == EntryKind::File {
+            actions.push(HyperBackupUiAction::HoverPreviewCandidate {
+                path: visible_entry.path().clone(),
+                entry: visible_entry.entry().clone(),
+            });
+        }
     });
 
     if visible_entry.entry().kind == EntryKind::Directory
@@ -904,7 +1313,23 @@ fn draw_preview_contents(
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         PreviewLoadResult::Image(preview_image) => {
-            preview_workspace.sync_to_path(path);
+            preview_workspace.sync_to_image(path, preview_image.image_size, preview_image.byte_len);
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Rotate Left").clicked() {
+                    preview_workspace.rotate_left();
+                }
+                if ui.button("Rotate Right").clicked() {
+                    preview_workspace.rotate_right();
+                }
+                if ui.button("Flip Horizontally").clicked() {
+                    preview_workspace.flip_horizontally();
+                }
+                if ui.button("Flip Vertically").clicked() {
+                    preview_workspace.flip_vertically();
+                }
+            });
+            ui.add_space(6.0);
 
             let available_size = ui.available_size_before_wrap();
             let desired_size = egui::vec2(
@@ -915,11 +1340,13 @@ fn draw_preview_contents(
                 ui.allocate_exact_size(desired_size, egui::Sense::drag());
             let painter = ui.painter_at(viewport_rect);
             let texture_size = preview_image.texture.size_vec2();
-            let fit_scale = (viewport_rect.width() / texture_size.x)
-                .min(viewport_rect.height() / texture_size.y)
+            let transform = preview_workspace.transform();
+            let oriented_texture_size = transformed_texture_size(texture_size, transform);
+            let fit_scale = (viewport_rect.width() / oriented_texture_size.x)
+                .min(viewport_rect.height() / oriented_texture_size.y)
                 .min(1.0);
 
-            let base_size = texture_size * fit_scale;
+            let base_size = oriented_texture_size * fit_scale;
             let mut zoom_factor = preview_workspace.zoom_factor();
             let mut pan = preview_workspace.pan();
 
@@ -964,12 +1391,7 @@ fn draw_preview_contents(
 
             let image_rect = egui::Rect::from_center_size(viewport_rect.center() + pan, display_size);
             painter.rect_filled(viewport_rect, 4.0, ui.visuals().extreme_bg_color);
-            painter.image(
-                preview_image.texture.id(),
-                image_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
+            paint_transformed_preview_image(&painter, preview_image.texture.id(), image_rect, transform);
             painter.rect_stroke(
                 viewport_rect,
                 4.0,
@@ -984,17 +1406,12 @@ fn draw_preview_contents(
                     egui::CursorIcon::Grab
                 });
             }
-
-            ui.separator();
-            ui.monospace(format!("zoom: {:.0}%", zoom_factor * 100.0));
-            ui.monospace(format!(
-                "{} x {} px",
-                preview_image.image_size[0], preview_image.image_size[1]
-            ));
-            ui.monospace(format!("cached bytes: {}", preview_image.byte_len));
-            ui.small("Scroll to zoom. Drag with left mouse to pan.");
         }
     }
+}
+
+fn is_supported_tree_entry(entry: &DirectoryEntry) -> bool {
+    entry.kind == EntryKind::Directory || is_previewable_image_name(&entry.name)
 }
 
 fn clamp_preview_pan(viewport_size: egui::Vec2, image_size: egui::Vec2, pan: egui::Vec2) -> egui::Vec2 {
@@ -1004,4 +1421,49 @@ fn clamp_preview_pan(viewport_size: egui::Vec2, image_size: egui::Vec2, pan: egu
         pan.x.clamp(-overflow_x, overflow_x),
         pan.y.clamp(-overflow_y, overflow_y),
     )
+}
+
+fn transformed_texture_size(
+    texture_size: egui::Vec2,
+    transform: PreviewImageTransform,
+) -> egui::Vec2 {
+    if transform.swaps_axes() {
+        egui::vec2(texture_size.y, texture_size.x)
+    } else {
+        texture_size
+    }
+}
+
+fn paint_transformed_preview_image(
+    painter: &egui::Painter,
+    texture_id: egui::TextureId,
+    image_rect: egui::Rect,
+    transform: PreviewImageTransform,
+) {
+    let mut mesh = egui::epaint::Mesh::with_texture(texture_id);
+    let uv_corners = transform.uv_corners();
+    let positions = [
+        image_rect.left_top(),
+        image_rect.right_top(),
+        image_rect.right_bottom(),
+        image_rect.left_bottom(),
+    ];
+
+    let start = u32::try_from(mesh.vertices.len()).unwrap_or(0);
+    for (position, uv) in positions.into_iter().zip(uv_corners) {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: position,
+            uv,
+            color: egui::Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[
+        start,
+        start + 1,
+        start + 2,
+        start,
+        start + 2,
+        start + 3,
+    ]);
+    painter.add(egui::Shape::mesh(mesh));
 }

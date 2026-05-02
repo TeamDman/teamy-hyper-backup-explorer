@@ -12,6 +12,7 @@ pub struct HyperBackupUiState {
     backup_tree: BackupTreeState,
     preview_cache: PreviewCache,
     preview_workspace: PreviewWorkspaceState,
+    indicated_items_flatten: bool,
 }
 
 impl HyperBackupUiState {
@@ -38,21 +39,49 @@ impl HyperBackupUiState {
     ) -> (&mut PreviewCache, &mut PreviewWorkspaceState) {
         (&mut self.preview_cache, &mut self.preview_workspace)
     }
+
+    pub fn backup_tree_preview_cache_and_workspace(
+        &mut self,
+    ) -> (&BackupTreeState, &mut PreviewCache, &PreviewWorkspaceState) {
+        (&self.backup_tree, &mut self.preview_cache, &self.preview_workspace)
+    }
+
+    pub fn backup_tree_and_indicated_items_flatten_mut(
+        &mut self,
+    ) -> (&mut BackupTreeState, &mut bool) {
+        (&mut self.backup_tree, &mut self.indicated_items_flatten)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct PreviewWorkspaceState {
     focused_path: Option<String>,
+    focused_image: Option<FocusedPreviewImage>,
     zoom_factor: f32,
     pan: egui::Vec2,
+    transform: PreviewImageTransform,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FocusedPreviewImage {
+    path: String,
+    image_size: [usize; 2],
+    byte_len: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewImageTransform {
+    uv_corners: [egui::Pos2; 4],
 }
 
 impl Default for PreviewWorkspaceState {
     fn default() -> Self {
         Self {
             focused_path: None,
+            focused_image: None,
             zoom_factor: 1.0,
             pan: egui::Vec2::ZERO,
+            transform: PreviewImageTransform::default(),
         }
     }
 }
@@ -64,6 +93,22 @@ impl PreviewWorkspaceState {
             self.focused_path = Some(path_key);
             self.zoom_factor = 1.0;
             self.pan = egui::Vec2::ZERO;
+            self.transform = PreviewImageTransform::default();
+        }
+    }
+
+    pub fn sync_to_image(&mut self, path: &VirtualPath, image_size: [usize; 2], byte_len: usize) {
+        self.sync_to_path(path);
+        let focused_image = FocusedPreviewImage {
+            path: path.render(),
+            image_size,
+            byte_len,
+        };
+        if self.focused_image.as_ref() != Some(&focused_image) {
+            self.focused_image = Some(focused_image);
+            self.zoom_factor = 1.0;
+            self.pan = egui::Vec2::ZERO;
+            self.transform = PreviewImageTransform::default();
         }
     }
 
@@ -81,9 +126,100 @@ impl PreviewWorkspaceState {
         self.zoom_factor = zoom_factor.clamp(1.0, 24.0);
         self.pan = pan;
     }
+
+    #[must_use]
+    pub fn transform(&self) -> PreviewImageTransform {
+        self.transform
+    }
+
+    #[must_use]
+    pub fn focused_path(&self) -> Option<&str> {
+        self.focused_path.as_deref()
+    }
+
+    pub fn rotate_left(&mut self) {
+        self.transform.rotate_left();
+    }
+
+    pub fn rotate_right(&mut self) {
+        self.transform.rotate_right();
+    }
+
+    pub fn flip_horizontally(&mut self) {
+        self.transform.flip_horizontally();
+    }
+
+    pub fn flip_vertically(&mut self) {
+        self.transform.flip_vertically();
+    }
 }
 
-#[derive(Debug, Default)]
+impl Default for PreviewImageTransform {
+    fn default() -> Self {
+        Self {
+            uv_corners: canonical_uv_corners(),
+        }
+    }
+}
+
+impl PreviewImageTransform {
+    #[must_use]
+    pub fn uv_corners(&self) -> [egui::Pos2; 4] {
+        self.uv_corners
+    }
+
+    #[must_use]
+    pub fn swaps_axes(&self) -> bool {
+        (self.uv_corners[0].x - self.uv_corners[1].x).abs() < f32::EPSILON
+    }
+
+    fn rotate_left(&mut self) {
+        self.uv_corners = [
+            self.uv_corners[1],
+            self.uv_corners[2],
+            self.uv_corners[3],
+            self.uv_corners[0],
+        ];
+    }
+
+    fn rotate_right(&mut self) {
+        self.uv_corners = [
+            self.uv_corners[3],
+            self.uv_corners[0],
+            self.uv_corners[1],
+            self.uv_corners[2],
+        ];
+    }
+
+    fn flip_horizontally(&mut self) {
+        self.uv_corners = [
+            self.uv_corners[1],
+            self.uv_corners[0],
+            self.uv_corners[3],
+            self.uv_corners[2],
+        ];
+    }
+
+    fn flip_vertically(&mut self) {
+        self.uv_corners = [
+            self.uv_corners[3],
+            self.uv_corners[2],
+            self.uv_corners[1],
+            self.uv_corners[0],
+        ];
+    }
+}
+
+const fn canonical_uv_corners() -> [egui::Pos2; 4] {
+    [
+        egui::pos2(0.0, 0.0),
+        egui::pos2(1.0, 0.0),
+        egui::pos2(1.0, 1.0),
+        egui::pos2(0.0, 1.0),
+    ]
+}
+
+#[derive(Debug)]
 pub struct BackupTreeState {
     loaded_directories: BTreeMap<String, DirectoryLoadState>,
     expanded_paths: BTreeSet<String>,
@@ -93,6 +229,25 @@ pub struct BackupTreeState {
     latest_selected: Option<String>,
     pending_selection: Option<String>,
     scroll_offset_y: f32,
+    show_only_supported_items: bool,
+    flatten_enabled: bool,
+}
+
+impl Default for BackupTreeState {
+    fn default() -> Self {
+        Self {
+            loaded_directories: BTreeMap::new(),
+            expanded_paths: BTreeSet::new(),
+            selected_entries: BTreeMap::new(),
+            selection_order: Vec::new(),
+            selection_anchor: None,
+            latest_selected: None,
+            pending_selection: None,
+            scroll_offset_y: 0.0,
+            show_only_supported_items: true,
+            flatten_enabled: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -101,7 +256,7 @@ enum DirectoryLoadState {
     Failed(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedEntry {
     path: VirtualPath,
     entry: DirectoryEntry,
@@ -242,6 +397,16 @@ impl BackupTreeState {
             .collect()
     }
 
+    pub fn restore_selection(&mut self, entries: &[SelectedEntry]) {
+        self.clear_selection();
+        self.pending_selection = None;
+        for selected_entry in entries {
+            self.upsert_selection(selected_entry.path.clone(), selected_entry.entry.clone());
+        }
+        self.latest_selected = entries.last().map(|entry| entry.path.render());
+        self.selection_anchor = entries.first().map(|entry| entry.path.render());
+    }
+
     #[must_use]
     pub fn selection_count(&self) -> usize {
         self.selected_entries.len()
@@ -271,8 +436,38 @@ impl BackupTreeState {
     }
 
     #[must_use]
+    pub fn show_only_supported_items(&self) -> bool {
+        self.show_only_supported_items
+    }
+
+    pub fn set_show_only_supported_items(&mut self, value: bool) {
+        self.show_only_supported_items = value;
+    }
+
+    #[must_use]
+    pub fn flatten_enabled(&self) -> bool {
+        self.flatten_enabled
+    }
+
+    pub fn set_flatten_enabled(&mut self, value: bool) {
+        self.flatten_enabled = value;
+    }
+
+    #[must_use]
     pub fn is_expanded(&self, path: &VirtualPath) -> bool {
-        path.render() == "/" || self.expanded_paths.contains(&path.render())
+        path.render() == "/" || self.flatten_enabled || self.expanded_paths.contains(&path.render())
+    }
+
+    pub fn apply_directory_load_result(
+        &mut self,
+        path: &VirtualPath,
+        result: Result<Vec<DirectoryEntry>, String>,
+    ) {
+        let load_state = match result {
+            Ok(entries) => DirectoryLoadState::Loaded(entries),
+            Err(error) => DirectoryLoadState::Failed(error),
+        };
+        self.loaded_directories.insert(path.render(), load_state);
     }
 
     #[must_use]
@@ -516,6 +711,31 @@ mod tests {
 
         assert_eq!(state.load_error(&root), Some("boom"));
         assert!(state.visible_entries().is_empty());
+    }
+
+    #[test]
+    fn backup_tree_state_flatten_expands_loaded_descendants() {
+        let root = VirtualPath::default();
+        let share = root.resolve("share").expect("share should resolve");
+        let mut state = BackupTreeState::default();
+        state.ensure_loaded_with(&root, |_| {
+            Ok(vec![directory_entry("share", EntryKind::Directory)])
+        });
+        state.apply_directory_load_result(
+            &share,
+            Ok(vec![directory_entry("movie.jpg", EntryKind::File)]),
+        );
+
+        assert_eq!(state.visible_entries().len(), 1);
+
+        state.set_flatten_enabled(true);
+
+        let visible_paths = state
+            .visible_entries()
+            .into_iter()
+            .map(|entry| entry.path().render())
+            .collect::<Vec<_>>();
+        assert_eq!(visible_paths, vec!["/share", "/share/movie.jpg"]);
     }
 
     #[test]

@@ -11,14 +11,21 @@ use crate::hyper::BackupArchive;
 use crate::paths::APP_HOME;
 use crate::ui::behavior::DecompressionJobSummarySnapshot;
 use crate::ui::behavior::DecompressionQueueSnapshot;
+use crate::ui::behavior::FileTypeSummary;
+use crate::ui::behavior::FileTypeSummaryRow;
 use crate::ui::behavior::HyperBackupUiAction;
 use crate::ui::behavior::HyperBackupUiBehavior;
 use crate::ui::behavior::HyperBackupUiPane;
+use crate::ui::behavior::PreviewDisplaySource;
+use crate::ui::behavior::PreviewDisplayTarget;
 use crate::ui::behavior::create_default_tree;
 use crate::ui::preview::LoadedPreviewResult;
+use crate::ui::preview::is_previewable_image_name;
 use crate::ui::preview::load_preview_result;
 use crate::ui::state::HyperBackupUiState;
+use crate::ui::state::SelectedEntry;
 use crate::ui::state::SelectionRequest;
+use crate::ui::state::VisibleTreeEntry;
 use crate::hyper::DirectoryEntry;
 use crate::hyper::EntryKind;
 use crate::hyper::VirtualPath;
@@ -26,10 +33,17 @@ use eframe::egui;
 use eyre::eyre;
 use rfd::FileDialog;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::TryRecvError;
+use std::thread;
 use std::time::Duration;
 use tokio::task::JoinSet;
+
+const HOVER_PREFETCH_DELAY_SECONDS: f64 = 0.2;
 
 /// # Errors
 ///
@@ -58,6 +72,9 @@ struct HyperBackupUiApp {
     status_message: Option<String>,
     queue: DecompressionQueueState,
     preview_load: PreviewLoadState,
+    file_types: FileTypeState,
+    backup_tree_discovery: BackupTreeDiscoveryState,
+    selection_history: SelectionHistoryState,
     state: HyperBackupUiState,
     tree: egui_tiles::Tree<HyperBackupUiPane>,
 }
@@ -75,6 +92,9 @@ impl HyperBackupUiApp {
             status_message: None,
             queue: DecompressionQueueState::default(),
             preview_load: PreviewLoadState::default(),
+            file_types: FileTypeState::default(),
+            backup_tree_discovery: BackupTreeDiscoveryState::default(),
+            selection_history: SelectionHistoryState::default(),
             state: HyperBackupUiState::default(),
             tree: create_default_tree(),
         }
@@ -96,6 +116,9 @@ impl HyperBackupUiApp {
                 self.archive = None;
                 self.active_backup_path = None;
                 self.preview_load = PreviewLoadState::default();
+                self.file_types = FileTypeState::default();
+                self.backup_tree_discovery = BackupTreeDiscoveryState::default();
+                self.selection_history = SelectionHistoryState::default();
                 self.state = HyperBackupUiState::default();
                 self.queue = DecompressionQueueState::default();
                 self.tree = create_default_tree();
@@ -130,6 +153,9 @@ impl HyperBackupUiApp {
                 self.archive = None;
                 self.active_backup_path = None;
                 self.preview_load = PreviewLoadState::default();
+                self.file_types = FileTypeState::default();
+                self.backup_tree_discovery = BackupTreeDiscoveryState::default();
+                self.selection_history = SelectionHistoryState::default();
                 self.state = HyperBackupUiState::default();
                 self.queue = DecompressionQueueState::default();
                 self.tree = create_default_tree();
@@ -166,6 +192,9 @@ impl HyperBackupUiApp {
                 self.active_backup_path = Some(canonical.clone());
                 self.archive = Some(archive);
                 self.preview_load = PreviewLoadState::default();
+                self.file_types = FileTypeState::default();
+                self.backup_tree_discovery = BackupTreeDiscoveryState::default();
+                self.selection_history = SelectionHistoryState::default();
                 self.state = HyperBackupUiState::default();
                 self.queue = DecompressionQueueState::default();
                 self.tree = create_default_tree();
@@ -181,6 +210,13 @@ impl HyperBackupUiApp {
 impl eframe::App for HyperBackupUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_preview_results(ctx);
+        self.poll_backup_tree_discovery();
+        self.poll_file_types();
+        self.sync_backup_tree_flatten_discovery();
+        self.ensure_file_type_scan();
+        self.handle_history_pointer_buttons(ctx);
+        self.handle_random_selection_hotkey(ctx);
+        self.preview_load.hover_seen_this_frame = false;
 
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -217,16 +253,23 @@ impl eframe::App for HyperBackupUiApp {
             (Some(project), Some(archive)) => {
                 let mut actions = Vec::new();
                 let queue_snapshot = self.queue.snapshot();
+                let preview_target = self.preview_display_target();
                 let mut behavior = HyperBackupUiBehavior::new(
                     archive,
                     &mut self.state,
                     Some(project.config()),
                     Some(project.projection()),
                     Some(&queue_snapshot),
+                    preview_target.as_ref(),
+                    self.file_types.summary.as_ref(),
+                    self.file_types.loading,
+                    self.file_types.error.as_deref(),
+                    self.backup_tree_discovery.loading,
                     &mut actions,
                 );
                 self.tree.ui(&mut behavior, ui);
                 self.apply_ui_actions(ctx, actions);
+                self.drive_hover_prefetch(ctx);
             }
         });
 
@@ -234,7 +277,11 @@ impl eframe::App for HyperBackupUiApp {
 
         self.poll_decompression_results();
         self.spawn_decompression_jobs();
-        if self.preview_load.pending_selection.is_some() {
+        if self.preview_load.pending_selection.is_some()
+            || self.preview_load.hover_candidate.is_some()
+            || self.file_types.loading
+            || self.backup_tree_discovery.loading
+        {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
@@ -242,24 +289,57 @@ impl eframe::App for HyperBackupUiApp {
 
 #[derive(Debug, Default)]
 struct PreviewLoadState {
-    next_request_id: u64,
     pending_selection: Option<PendingPreviewSelection>,
+    hover_candidate: Option<HoveredPreviewCandidate>,
+    hover_seen_this_frame: bool,
+    inflight_paths: BTreeSet<String>,
     join_set: JoinSet<PreviewJobResult>,
+}
+
+#[derive(Debug, Default)]
+struct FileTypeState {
+    summary: Option<FileTypeSummary>,
+    error: Option<String>,
+    loading: bool,
+    receiver: Option<Receiver<FileTypeScanUpdate>>,
+}
+
+#[derive(Debug, Default)]
+struct BackupTreeDiscoveryState {
+    started: bool,
+    loading: bool,
+    receiver: Option<Receiver<BackupTreeDiscoveryUpdate>>,
 }
 
 #[derive(Debug, Clone)]
 struct PendingPreviewSelection {
-    request_id: u64,
     path: VirtualPath,
     entry: DirectoryEntry,
     request: SelectionRequest,
 }
 
+#[derive(Debug, Clone)]
+struct HoveredPreviewCandidate {
+    path: VirtualPath,
+    entry: DirectoryEntry,
+    hover_started_at: f64,
+}
+
 #[derive(Debug)]
 struct PreviewJobResult {
-    request_id: u64,
     path: VirtualPath,
     result: LoadedPreviewResult,
+}
+
+#[derive(Debug, Default)]
+struct SelectionHistoryState {
+    events: Vec<SelectionHistoryEvent>,
+    cursor: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectionHistoryEvent {
+    entries: Vec<SelectedEntry>,
 }
 
 #[derive(Debug, Default)]
@@ -292,7 +372,51 @@ struct DecompressionJobResult {
     result: eyre::Result<EnsureDecompressedOutcome>,
 }
 
+#[derive(Debug, Clone)]
+enum FileTypeScanUpdate {
+    Progress(FileTypeSummary),
+    Completed(FileTypeSummary),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+enum BackupTreeDiscoveryUpdate {
+    DirectoryLoaded {
+        path: VirtualPath,
+        entries: Vec<DirectoryEntry>,
+    },
+    DirectoryFailed {
+        path: VirtualPath,
+        error: String,
+    },
+    Finished,
+}
+
 impl HyperBackupUiApp {
+    fn preview_display_target(&self) -> Option<PreviewDisplayTarget> {
+        if let Some(candidate) = self.preview_load.hover_candidate.as_ref()
+            && self.state.preview_cache().has_cached_result(&candidate.path)
+        {
+            return Some(PreviewDisplayTarget::new(
+                candidate.path.clone(),
+                candidate.entry.clone(),
+                PreviewDisplaySource::Hover,
+            ));
+        }
+
+        self.state
+            .backup_tree()
+            .most_recently_selected_entry()
+            .cloned()
+            .map(|selection| {
+                PreviewDisplayTarget::new(
+                    selection.path().clone(),
+                    selection.entry().clone(),
+                    PreviewDisplaySource::Selection,
+                )
+            })
+    }
+
     fn apply_ui_actions(&mut self, ctx: &egui::Context, actions: Vec<HyperBackupUiAction>) {
         for action in actions {
             match action {
@@ -301,6 +425,9 @@ impl HyperBackupUiApp {
                     entry,
                     request,
                 } => self.request_selection(ctx, path, entry, request),
+                HyperBackupUiAction::HoverPreviewCandidate { path, entry } => {
+                    self.observe_hover_preview_candidate(ctx, path, entry);
+                }
                 HyperBackupUiAction::ChangeIndication {
                     virtual_paths,
                     indication,
@@ -399,25 +526,32 @@ impl HyperBackupUiApp {
             return;
         }
 
+        if self.preview_load.inflight_paths.contains(&path.render()) {
+            self.preview_load.pending_selection = Some(PendingPreviewSelection {
+                path: path.clone(),
+                entry,
+                request,
+            });
+            self.state.backup_tree_mut().set_pending_selection(&path);
+            return;
+        }
+
         let Some(archive) = self.archive.clone() else {
             self.apply_selection_now(&path, &entry, request);
             return;
         };
 
-        let request_id = self.preview_load.next_request_id;
-        self.preview_load.next_request_id += 1;
         let max_texture_side = ctx.input(|input| input.max_texture_side);
         let worker_path = path.clone();
         let worker_entry = entry.clone();
         self.preview_load.pending_selection = Some(PendingPreviewSelection {
-            request_id,
             path: path.clone(),
             entry,
             request,
         });
+        self.preview_load.inflight_paths.insert(path.render());
         self.state.backup_tree_mut().set_pending_selection(&path);
         self.preview_load.join_set.spawn_blocking(move || PreviewJobResult {
-            request_id,
             path: worker_path.clone(),
             result: load_preview_result(&archive, &worker_path, &worker_entry, max_texture_side),
         });
@@ -434,6 +568,7 @@ impl HyperBackupUiApp {
         self.state
             .backup_tree_mut()
             .apply_selection(path, entry, request, &visible_entries);
+        self.record_selection_history_event();
     }
 
     fn poll_preview_results(&mut self, ctx: &egui::Context) {
@@ -453,6 +588,7 @@ impl HyperBackupUiApp {
     }
 
     fn handle_preview_result(&mut self, ctx: &egui::Context, job_result: PreviewJobResult) {
+        self.preview_load.inflight_paths.remove(&job_result.path.render());
         self.state
             .preview_cache_mut()
             .store_loaded_result(ctx, &job_result.path, job_result.result);
@@ -461,7 +597,7 @@ impl HyperBackupUiApp {
             .preview_load
             .pending_selection
             .as_ref()
-            .is_some_and(|pending| pending.request_id == job_result.request_id);
+            .is_some_and(|pending| pending.path == job_result.path);
         if !should_commit {
             return;
         }
@@ -470,6 +606,254 @@ impl HyperBackupUiApp {
             return;
         };
         self.apply_selection_now(&pending.path, &pending.entry, pending.request);
+    }
+
+    fn observe_hover_preview_candidate(
+        &mut self,
+        ctx: &egui::Context,
+        path: VirtualPath,
+        entry: DirectoryEntry,
+    ) {
+        self.preview_load.hover_seen_this_frame = true;
+        let now = ctx.input(|input| input.time);
+        match self.preview_load.hover_candidate.as_mut() {
+            Some(candidate) if candidate.path == path => {}
+            Some(candidate) => {
+                *candidate = HoveredPreviewCandidate {
+                    path,
+                    entry,
+                    hover_started_at: now,
+                };
+            }
+            None => {
+                self.preview_load.hover_candidate = Some(HoveredPreviewCandidate {
+                    path,
+                    entry,
+                    hover_started_at: now,
+                });
+            }
+        }
+    }
+
+    fn drive_hover_prefetch(&mut self, ctx: &egui::Context) {
+        if !self.preview_load.hover_seen_this_frame {
+            self.preview_load.hover_candidate = None;
+            return;
+        }
+
+        let Some(candidate) = self.preview_load.hover_candidate.clone() else {
+            return;
+        };
+        if self.state.preview_cache().has_cached_result(&candidate.path)
+            || self.preview_load.inflight_paths.contains(&candidate.path.render())
+        {
+            return;
+        }
+
+        let now = ctx.input(|input| input.time);
+        if now - candidate.hover_started_at < HOVER_PREFETCH_DELAY_SECONDS {
+            return;
+        }
+
+        let Some(archive) = self.archive.clone() else {
+            return;
+        };
+        let max_texture_side = ctx.input(|input| input.max_texture_side);
+        let worker_path = candidate.path.clone();
+        let worker_entry = candidate.entry.clone();
+        self.preview_load.inflight_paths.insert(worker_path.render());
+        self.preview_load.join_set.spawn_blocking(move || PreviewJobResult {
+            path: worker_path.clone(),
+            result: load_preview_result(&archive, &worker_path, &worker_entry, max_texture_side),
+        });
+    }
+
+    fn record_selection_history_event(&mut self) {
+        let entries = self.state.backup_tree().selected_entries();
+        if entries.is_empty() {
+            return;
+        }
+
+        if let Some(cursor) = self.selection_history.cursor
+            && self.selection_history.events.get(cursor).is_some_and(|event| event.entries == entries)
+        {
+            return;
+        }
+
+        if let Some(cursor) = self.selection_history.cursor {
+            self.selection_history.events.truncate(cursor + 1);
+        }
+        self.selection_history.events.push(SelectionHistoryEvent { entries });
+        self.selection_history.cursor = self.selection_history.events.len().checked_sub(1);
+    }
+
+    fn handle_history_pointer_buttons(&mut self, ctx: &egui::Context) {
+        let go_back = ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Extra1));
+        let go_forward = ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Extra2));
+        if go_back {
+            self.navigate_selection_history(-1);
+        }
+        if go_forward {
+            self.navigate_selection_history(1);
+        }
+    }
+
+    fn navigate_selection_history(&mut self, delta: isize) {
+        let Some(current) = self.selection_history.cursor else {
+            return;
+        };
+        let Some(next_index) = current.checked_add_signed(delta) else {
+            return;
+        };
+        let Some(event) = self.selection_history.events.get(next_index).cloned() else {
+            return;
+        };
+
+        self.selection_history.cursor = Some(next_index);
+        self.state.backup_tree_mut().restore_selection(&event.entries);
+        self.state.backup_tree_mut().clear_pending_selection();
+        self.preview_load.pending_selection = None;
+    }
+
+    fn handle_random_selection_hotkey(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input(|input| input.key_pressed(egui::Key::F2));
+        if !pressed {
+            return;
+        }
+
+        let visible_entries = visible_backup_tree_entries(self.state.backup_tree());
+        if visible_entries.is_empty() {
+            return;
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.subsec_nanos());
+        let index = usize::try_from(now).unwrap_or(0) % visible_entries.len();
+        let entry = visible_entries[index].clone();
+        self.request_selection(
+            ctx,
+            entry.path().clone(),
+            entry.entry().clone(),
+            SelectionRequest {
+                toggle: false,
+                range: false,
+            },
+        );
+    }
+
+    fn sync_backup_tree_flatten_discovery(&mut self) {
+        if !self.state.backup_tree().flatten_enabled() {
+            self.backup_tree_discovery = BackupTreeDiscoveryState::default();
+            return;
+        }
+        if self.backup_tree_discovery.started {
+            return;
+        }
+
+        let Some(archive) = self.archive.clone() else {
+            return;
+        };
+
+        let (sender, receiver) = mpsc::channel();
+        self.backup_tree_discovery.started = true;
+        self.backup_tree_discovery.loading = true;
+        self.backup_tree_discovery.receiver = Some(receiver);
+        thread::spawn(move || discover_backup_tree_flatten(archive, sender));
+    }
+
+    fn poll_backup_tree_discovery(&mut self) {
+        let mut finished = false;
+        let Some(receiver) = self.backup_tree_discovery.receiver.as_ref() else {
+            return;
+        };
+
+        loop {
+            match receiver.try_recv() {
+                Ok(update) => match update {
+                    BackupTreeDiscoveryUpdate::DirectoryLoaded { path, entries } => {
+                        self.state
+                            .backup_tree_mut()
+                            .apply_directory_load_result(&path, Ok(entries));
+                    }
+                    BackupTreeDiscoveryUpdate::DirectoryFailed { path, error } => {
+                        self.state
+                            .backup_tree_mut()
+                            .apply_directory_load_result(&path, Err(error));
+                    }
+                    BackupTreeDiscoveryUpdate::Finished => {
+                        finished = true;
+                        break;
+                    }
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+
+        if finished {
+            self.backup_tree_discovery.loading = false;
+            self.backup_tree_discovery.receiver = None;
+        }
+    }
+
+    fn ensure_file_type_scan(&mut self) {
+        if self.file_types.loading
+            || self.file_types.summary.is_some()
+            || self.file_types.error.is_some()
+        {
+            return;
+        }
+
+        let Some(archive) = self.archive.clone() else {
+            return;
+        };
+
+        let (sender, receiver) = mpsc::channel();
+        self.file_types.loading = true;
+        self.file_types.receiver = Some(receiver);
+        thread::spawn(move || scan_file_types_progressively(archive, sender));
+    }
+
+    fn poll_file_types(&mut self) {
+        let mut finished = false;
+        let Some(receiver) = self.file_types.receiver.as_ref() else {
+            return;
+        };
+
+        loop {
+            match receiver.try_recv() {
+                Ok(FileTypeScanUpdate::Progress(summary)) => {
+                    self.file_types.summary = Some(summary);
+                    self.file_types.error = None;
+                }
+                Ok(FileTypeScanUpdate::Completed(summary)) => {
+                    self.file_types.summary = Some(summary);
+                    self.file_types.error = None;
+                    finished = true;
+                    break;
+                }
+                Ok(FileTypeScanUpdate::Failed(error)) => {
+                    self.file_types.summary = None;
+                    self.file_types.error = Some(error);
+                    finished = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+
+        if finished {
+            self.file_types.loading = false;
+            self.file_types.receiver = None;
+        }
     }
 
     fn restore_backup_tree_view_state(&mut self) {
@@ -608,6 +992,136 @@ impl HyperBackupUiApp {
             }
         }
     }
+}
+
+fn scan_file_types_progressively(
+    archive: BackupArchive,
+    sender: mpsc::Sender<FileTypeScanUpdate>,
+) {
+    let mut counts = BTreeMap::<String, u64>::new();
+    let mut total_files = 0_u64;
+    let mut directories_scanned = 0_u64;
+    let mut stack = vec![VirtualPath::default()];
+
+    while let Some(path) = stack.pop() {
+        let entries = match archive.list_directory(&path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                let _ = sender.send(FileTypeScanUpdate::Failed(format!(
+                    "Failed to scan file types: {error}"
+                )));
+                return;
+            }
+        };
+
+        for entry in entries {
+            let child_path = path
+                .resolve(&entry.name)
+                .expect("directory entry names should resolve from their parent path");
+            match entry.kind {
+                EntryKind::Directory => stack.push(child_path),
+                EntryKind::File => {
+                    total_files += 1;
+                    let extension = entry
+                        .name
+                        .rsplit_once('.')
+                        .map(|(_, extension)| extension.to_ascii_lowercase())
+                        .filter(|extension| !extension.is_empty())
+                        .unwrap_or_else(|| "<no extension>".to_string());
+                    *counts.entry(extension).or_default() += 1;
+                }
+            }
+        }
+
+        directories_scanned += 1;
+        if directories_scanned == 1 || directories_scanned % 32 == 0 {
+            let _ = sender.send(FileTypeScanUpdate::Progress(build_file_type_summary(
+                total_files,
+                &counts,
+            )));
+        }
+    }
+
+    let _ = sender.send(FileTypeScanUpdate::Completed(build_file_type_summary(
+        total_files,
+        &counts,
+    )));
+}
+
+fn build_file_type_summary(
+    total_files: u64,
+    counts: &BTreeMap<String, u64>,
+) -> FileTypeSummary {
+    let mut rows = counts
+        .iter()
+        .map(|(extension, count)| FileTypeSummaryRow {
+            extension: extension.clone(),
+            count: *count,
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
+        right
+            .count
+            .cmp(&left.count)
+            .then_with(|| left.extension.cmp(&right.extension))
+    });
+
+    FileTypeSummary { total_files, rows }
+}
+
+fn discover_backup_tree_flatten(
+    archive: BackupArchive,
+    sender: mpsc::Sender<BackupTreeDiscoveryUpdate>,
+) {
+    let mut stack = vec![VirtualPath::default()];
+
+    while let Some(path) = stack.pop() {
+        match archive.list_directory(&path) {
+            Ok(entries) => {
+                for entry in &entries {
+                    if entry.kind == EntryKind::Directory
+                        && let Ok(child_path) = path.resolve(&entry.name)
+                    {
+                        stack.push(child_path);
+                    }
+                }
+                if sender
+                    .send(BackupTreeDiscoveryUpdate::DirectoryLoaded { path, entries })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(error) => {
+                if sender
+                    .send(BackupTreeDiscoveryUpdate::DirectoryFailed {
+                        path,
+                        error: error.to_string(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    let _ = sender.send(BackupTreeDiscoveryUpdate::Finished);
+}
+
+fn visible_backup_tree_entries(tree_state: &crate::ui::state::BackupTreeState) -> Vec<VisibleTreeEntry> {
+    tree_state
+        .visible_entries()
+        .into_iter()
+        .filter(|visible_entry| {
+            !tree_state.show_only_supported_items() || is_supported_visible_entry(visible_entry)
+        })
+        .collect()
+}
+
+fn is_supported_visible_entry(visible_entry: &VisibleTreeEntry) -> bool {
+    let entry = visible_entry.entry();
+    entry.kind == EntryKind::Directory || is_previewable_image_name(&entry.name)
 }
 
 impl DecompressionQueueState {
