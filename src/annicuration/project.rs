@@ -40,6 +40,14 @@ pub struct AnnicurationProjectConfig {
     pub decompress_indications: Vec<String>,
     pub preview_cache_limit_bytes: usize,
     pub decompression_concurrency_limit: usize,
+    #[serde(default)]
+    pub ui_state: AnnicurationProjectUiState,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct AnnicurationProjectUiState {
+    pub backup_tree_expanded_paths: Vec<String>,
+    pub backup_tree_scroll_offset_px: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
@@ -179,6 +187,7 @@ impl AnnicurationProjectConfig {
             decompress_indications: vec!["keep".to_string()],
             preview_cache_limit_bytes: DEFAULT_PREVIEW_CACHE_LIMIT_BYTES,
             decompression_concurrency_limit: DEFAULT_DECOMPRESSION_CONCURRENCY_LIMIT,
+            ui_state: AnnicurationProjectUiState::default(),
         }
     }
 }
@@ -308,6 +317,30 @@ impl AnnicurationProject {
             source_bkpi_path: canonical.clone(),
         })?;
         Ok(canonical)
+    }
+
+    pub fn set_backup_tree_view_state(
+        &mut self,
+        expanded_paths: Vec<String>,
+        scroll_offset_px: u32,
+    ) -> Result<bool> {
+        let mut expanded_paths = expanded_paths
+            .into_iter()
+            .filter(|path| path != "/")
+            .collect::<Vec<_>>();
+        expanded_paths.sort();
+        expanded_paths.dedup();
+
+        if self.config.ui_state.backup_tree_expanded_paths == expanded_paths
+            && self.config.ui_state.backup_tree_scroll_offset_px == scroll_offset_px
+        {
+            return Ok(false);
+        }
+
+        self.config.ui_state.backup_tree_expanded_paths = expanded_paths;
+        self.config.ui_state.backup_tree_scroll_offset_px = scroll_offset_px;
+        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+        Ok(true)
     }
 
     /// # Errors
@@ -1014,6 +1047,30 @@ mod tests {
             reopened_again.missing_decompression_requests(&BTreeSet::new()).len(),
             1
         );
+    }
+
+    #[test]
+    fn reopening_project_restores_backup_tree_ui_state() {
+        let dir = tempdir().expect("tempdir should work");
+        let project_path = dir.path().join("project");
+        std::fs::create_dir(&project_path).expect("project dir should create");
+
+        let mut project = AnnicurationProject::create(&project_path).expect("project create should work");
+        let changed = project
+            .set_backup_tree_view_state(
+                vec!["/photos".to_string(), "/photos/trip".to_string()],
+                144,
+            )
+            .expect("ui state write should work");
+
+        assert!(changed);
+
+        let reopened = AnnicurationProject::open(&project_path).expect("reopen should work");
+        assert_eq!(
+            reopened.config().ui_state.backup_tree_expanded_paths,
+            ["/photos", "/photos/trip"]
+        );
+        assert_eq!(reopened.config().ui_state.backup_tree_scroll_offset_px, 144);
     }
 
     #[test]

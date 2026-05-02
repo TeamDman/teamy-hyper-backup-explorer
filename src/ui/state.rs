@@ -29,6 +29,10 @@ impl HyperBackupUiState {
         &self.preview_cache
     }
 
+    pub fn preview_cache_mut(&mut self) -> &mut PreviewCache {
+        &mut self.preview_cache
+    }
+
     pub fn preview_cache_and_workspace_mut(
         &mut self,
     ) -> (&mut PreviewCache, &mut PreviewWorkspaceState) {
@@ -87,6 +91,8 @@ pub struct BackupTreeState {
     selection_order: Vec<String>,
     selection_anchor: Option<String>,
     latest_selected: Option<String>,
+    pending_selection: Option<String>,
+    scroll_offset_y: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -101,7 +107,7 @@ pub struct SelectedEntry {
     entry: DirectoryEntry,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectionRequest {
     pub toggle: bool,
     pub range: bool,
@@ -144,12 +150,14 @@ impl VisibleTreeEntry {
 }
 
 impl BackupTreeState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_only(&mut self, path: VirtualPath, entry: DirectoryEntry) {
         let key = path.render();
         self.clear_selection();
         self.upsert_selection(path, entry);
         self.latest_selected = Some(key.clone());
         self.selection_anchor = Some(key);
+        self.pending_selection = None;
     }
 
     pub fn ensure_loaded(&mut self, archive: &BackupArchive, path: &VirtualPath) -> bool {
@@ -194,6 +202,7 @@ impl BackupTreeState {
         request: SelectionRequest,
         visible_entries: &[VisibleTreeEntry],
     ) {
+        self.pending_selection = None;
         let key = path.render();
 
         if request.range {
@@ -244,6 +253,24 @@ impl BackupTreeState {
     }
 
     #[must_use]
+    pub fn is_pending_selection(&self, path: &VirtualPath) -> bool {
+        self.pending_selection.as_deref() == Some(path.render().as_str())
+    }
+
+    #[must_use]
+    pub fn pending_selection_path(&self) -> Option<&str> {
+        self.pending_selection.as_deref()
+    }
+
+    pub fn set_pending_selection(&mut self, path: &VirtualPath) {
+        self.pending_selection = Some(path.render());
+    }
+
+    pub fn clear_pending_selection(&mut self) {
+        self.pending_selection = None;
+    }
+
+    #[must_use]
     pub fn is_expanded(&self, path: &VirtualPath) -> bool {
         path.render() == "/" || self.expanded_paths.contains(&path.render())
     }
@@ -284,6 +311,66 @@ impl BackupTreeState {
 
         self.ensure_loaded_with(path, loader);
         self.expanded_paths.insert(key);
+    }
+
+    #[must_use]
+    pub fn expanded_paths_for_persistence(&self) -> Vec<String> {
+        self.expanded_paths.iter().cloned().collect()
+    }
+
+    pub fn restore_persisted_view(
+        &mut self,
+        archive: &BackupArchive,
+        expanded_paths: &[String],
+        scroll_offset_y: f32,
+    ) {
+        self.restore_persisted_view_with(expanded_paths, scroll_offset_y, |path| {
+            archive.list_directory(path)
+        });
+    }
+
+    pub fn restore_persisted_view_with(
+        &mut self,
+        expanded_paths: &[String],
+        scroll_offset_y: f32,
+        loader: impl Fn(&VirtualPath) -> eyre::Result<Vec<DirectoryEntry>>,
+    ) {
+        self.expanded_paths.clear();
+        self.scroll_offset_y = scroll_offset_y.max(0.0);
+        let root = VirtualPath::default();
+        self.ensure_loaded_with(&root, &loader);
+
+        let mut sorted_paths = expanded_paths.to_vec();
+        sorted_paths.sort_by_key(|path| path.matches('/').count());
+
+        for rendered_path in sorted_paths {
+            let trimmed = rendered_path.trim_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let mut current = VirtualPath::default();
+            for component in trimmed.split('/') {
+                if component.is_empty() {
+                    continue;
+                }
+                self.ensure_loaded_with(&current, &loader);
+                let Ok(next) = current.resolve(component) else {
+                    break;
+                };
+                self.expanded_paths.insert(next.render());
+                current = next;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn scroll_offset_y(&self) -> f32 {
+        self.scroll_offset_y
+    }
+
+    pub fn set_scroll_offset_y(&mut self, scroll_offset_y: f32) {
+        self.scroll_offset_y = scroll_offset_y.max(0.0);
     }
 
     #[must_use]
@@ -557,6 +644,36 @@ mod tests {
                 .render(),
             "/d.txt"
         );
+    }
+
+    #[test]
+    fn backup_tree_state_restores_expanded_paths_and_scroll() {
+        let mut state = BackupTreeState::default();
+        state.restore_persisted_view_with(
+            &[
+                "/photos".to_string(),
+                "/photos/trip".to_string(),
+            ],
+            128.0,
+            |path| match path.render().as_str() {
+                "/" => Ok(vec![directory_entry("photos", EntryKind::Directory)]),
+                "/photos" => Ok(vec![directory_entry("trip", EntryKind::Directory)]),
+                "/photos/trip" => Ok(Vec::new()),
+                other => Err(eyre::eyre!("unexpected path {other}")),
+            },
+        );
+
+        assert!(state.is_expanded(
+            &VirtualPath::default()
+                .resolve("/photos")
+                .expect("photos should resolve")
+        ));
+        assert!(state.is_expanded(
+            &VirtualPath::default()
+                .resolve("/photos/trip")
+                .expect("trip should resolve")
+        ));
+        assert_eq!(state.scroll_offset_y(), 128.0);
     }
 
     fn directory_entry(name: &str, kind: EntryKind) -> DirectoryEntry {

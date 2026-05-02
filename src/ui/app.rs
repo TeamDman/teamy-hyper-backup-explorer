@@ -15,13 +15,20 @@ use crate::ui::behavior::HyperBackupUiAction;
 use crate::ui::behavior::HyperBackupUiBehavior;
 use crate::ui::behavior::HyperBackupUiPane;
 use crate::ui::behavior::create_default_tree;
+use crate::ui::preview::LoadedPreviewResult;
+use crate::ui::preview::load_preview_result;
 use crate::ui::state::HyperBackupUiState;
+use crate::ui::state::SelectionRequest;
+use crate::hyper::DirectoryEntry;
+use crate::hyper::EntryKind;
+use crate::hyper::VirtualPath;
 use eframe::egui;
 use eyre::eyre;
 use rfd::FileDialog;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::task::JoinSet;
 
 /// # Errors
@@ -50,6 +57,7 @@ struct HyperBackupUiApp {
     recent_projects: RecentProjectsFile,
     status_message: Option<String>,
     queue: DecompressionQueueState,
+    preview_load: PreviewLoadState,
     state: HyperBackupUiState,
     tree: egui_tiles::Tree<HyperBackupUiPane>,
 }
@@ -66,6 +74,7 @@ impl HyperBackupUiApp {
             recent_projects: read_recent_projects(&APP_HOME).unwrap_or_default(),
             status_message: None,
             queue: DecompressionQueueState::default(),
+            preview_load: PreviewLoadState::default(),
             state: HyperBackupUiState::default(),
             tree: create_default_tree(),
         }
@@ -86,6 +95,7 @@ impl HyperBackupUiApp {
                 self.recent_projects = read_recent_projects(&APP_HOME).unwrap_or_default();
                 self.archive = None;
                 self.active_backup_path = None;
+                self.preview_load = PreviewLoadState::default();
                 self.state = HyperBackupUiState::default();
                 self.queue = DecompressionQueueState::default();
                 self.tree = create_default_tree();
@@ -93,6 +103,7 @@ impl HyperBackupUiApp {
                     self.open_backup_for_project(&mut project, &path);
                 }
                 self.project = Some(project);
+                self.restore_backup_tree_view_state();
                 self.configure_queue_from_project();
                 if self.archive.is_some() {
                     self.reconcile_decompression_queue();
@@ -118,6 +129,7 @@ impl HyperBackupUiApp {
                 self.recent_projects = read_recent_projects(&APP_HOME).unwrap_or_default();
                 self.archive = None;
                 self.active_backup_path = None;
+                self.preview_load = PreviewLoadState::default();
                 self.state = HyperBackupUiState::default();
                 self.queue = DecompressionQueueState::default();
                 self.tree = create_default_tree();
@@ -138,6 +150,7 @@ impl HyperBackupUiApp {
         };
         self.open_backup_for_project(&mut project, path);
         self.project = Some(project);
+        self.restore_backup_tree_view_state();
         self.configure_queue_from_project();
         if self.archive.is_some() {
             self.reconcile_decompression_queue();
@@ -152,6 +165,7 @@ impl HyperBackupUiApp {
             Ok((canonical, archive)) => {
                 self.active_backup_path = Some(canonical.clone());
                 self.archive = Some(archive);
+                self.preview_load = PreviewLoadState::default();
                 self.state = HyperBackupUiState::default();
                 self.queue = DecompressionQueueState::default();
                 self.tree = create_default_tree();
@@ -166,6 +180,8 @@ impl HyperBackupUiApp {
 
 impl eframe::App for HyperBackupUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_preview_results(ctx);
+
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 let project_label = self.project.as_ref().map_or_else(
@@ -210,13 +226,40 @@ impl eframe::App for HyperBackupUiApp {
                     &mut actions,
                 );
                 self.tree.ui(&mut behavior, ui);
-                self.apply_ui_actions(actions);
+                self.apply_ui_actions(ctx, actions);
             }
         });
 
+        self.persist_backup_tree_view_state();
+
         self.poll_decompression_results();
         self.spawn_decompression_jobs();
+        if self.preview_load.pending_selection.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
     }
+}
+
+#[derive(Debug, Default)]
+struct PreviewLoadState {
+    next_request_id: u64,
+    pending_selection: Option<PendingPreviewSelection>,
+    join_set: JoinSet<PreviewJobResult>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPreviewSelection {
+    request_id: u64,
+    path: VirtualPath,
+    entry: DirectoryEntry,
+    request: SelectionRequest,
+}
+
+#[derive(Debug)]
+struct PreviewJobResult {
+    request_id: u64,
+    path: VirtualPath,
+    result: LoadedPreviewResult,
 }
 
 #[derive(Debug, Default)]
@@ -250,9 +293,14 @@ struct DecompressionJobResult {
 }
 
 impl HyperBackupUiApp {
-    fn apply_ui_actions(&mut self, actions: Vec<HyperBackupUiAction>) {
+    fn apply_ui_actions(&mut self, ctx: &egui::Context, actions: Vec<HyperBackupUiAction>) {
         for action in actions {
             match action {
+                HyperBackupUiAction::RequestSelection {
+                    path,
+                    entry,
+                    request,
+                } => self.request_selection(ctx, path, entry, request),
                 HyperBackupUiAction::ChangeIndication {
                     virtual_paths,
                     indication,
@@ -332,6 +380,122 @@ impl HyperBackupUiApp {
             return;
         };
         self.queue.concurrency_limit = project.config().decompression_concurrency_limit.max(1);
+    }
+
+    fn request_selection(
+        &mut self,
+        ctx: &egui::Context,
+        path: VirtualPath,
+        entry: DirectoryEntry,
+        request: SelectionRequest,
+    ) {
+        if entry.kind != EntryKind::File || request.toggle || request.range {
+            self.apply_selection_now(&path, &entry, request);
+            return;
+        }
+
+        if self.state.preview_cache().has_cached_result(&path) {
+            self.apply_selection_now(&path, &entry, request);
+            return;
+        }
+
+        let Some(archive) = self.archive.clone() else {
+            self.apply_selection_now(&path, &entry, request);
+            return;
+        };
+
+        let request_id = self.preview_load.next_request_id;
+        self.preview_load.next_request_id += 1;
+        let max_texture_side = ctx.input(|input| input.max_texture_side);
+        let worker_path = path.clone();
+        let worker_entry = entry.clone();
+        self.preview_load.pending_selection = Some(PendingPreviewSelection {
+            request_id,
+            path: path.clone(),
+            entry,
+            request,
+        });
+        self.state.backup_tree_mut().set_pending_selection(&path);
+        self.preview_load.join_set.spawn_blocking(move || PreviewJobResult {
+            request_id,
+            path: worker_path.clone(),
+            result: load_preview_result(&archive, &worker_path, &worker_entry, max_texture_side),
+        });
+    }
+
+    fn apply_selection_now(
+        &mut self,
+        path: &VirtualPath,
+        entry: &DirectoryEntry,
+        request: SelectionRequest,
+    ) {
+        let visible_entries = self.state.backup_tree().visible_entries();
+        self.state.backup_tree_mut().clear_pending_selection();
+        self.state
+            .backup_tree_mut()
+            .apply_selection(path, entry, request, &visible_entries);
+    }
+
+    fn poll_preview_results(&mut self, ctx: &egui::Context) {
+        loop {
+            let Some(join_result) = self.preview_load.join_set.try_join_next() else {
+                break;
+            };
+            match join_result {
+                Ok(job_result) => self.handle_preview_result(ctx, job_result),
+                Err(error) => {
+                    self.state.backup_tree_mut().clear_pending_selection();
+                    self.preview_load.pending_selection = None;
+                    self.status_message = Some(format!("Preview worker failed: {error}"));
+                }
+            }
+        }
+    }
+
+    fn handle_preview_result(&mut self, ctx: &egui::Context, job_result: PreviewJobResult) {
+        self.state
+            .preview_cache_mut()
+            .store_loaded_result(ctx, &job_result.path, job_result.result);
+
+        let should_commit = self
+            .preview_load
+            .pending_selection
+            .as_ref()
+            .is_some_and(|pending| pending.request_id == job_result.request_id);
+        if !should_commit {
+            return;
+        }
+
+        let Some(pending) = self.preview_load.pending_selection.take() else {
+            return;
+        };
+        self.apply_selection_now(&pending.path, &pending.entry, pending.request);
+    }
+
+    fn restore_backup_tree_view_state(&mut self) {
+        let (Some(project), Some(archive)) = (self.project.as_ref(), self.archive.as_ref()) else {
+            return;
+        };
+        self.state.backup_tree_mut().restore_persisted_view(
+            archive,
+            &project.config().ui_state.backup_tree_expanded_paths,
+            project.config().ui_state.backup_tree_scroll_offset_px as f32,
+        );
+    }
+
+    fn persist_backup_tree_view_state(&mut self) {
+        let Some(project) = self.project.as_mut() else {
+            return;
+        };
+        if self.archive.is_none() {
+            return;
+        }
+
+        let expanded_paths = self.state.backup_tree().expanded_paths_for_persistence();
+        let scroll_offset_px = self.state.backup_tree().scroll_offset_y().round().max(0.0) as u32;
+        if let Err(error) = project.set_backup_tree_view_state(expanded_paths, scroll_offset_px) {
+            self.status_message = Some(format!("Failed to persist tree view state: {error}"));
+        }
     }
 
     fn reconcile_decompression_queue(&mut self) {

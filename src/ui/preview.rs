@@ -28,10 +28,9 @@ pub struct PreviewCache {
 }
 
 struct PreviewCacheEntry {
-    bytes: Arc<[u8]>,
+    bytes: Option<Arc<[u8]>>,
     byte_len: usize,
-    texture: Option<egui::TextureHandle>,
-    image_size: Option<[usize; 2]>,
+    result: Option<PreviewLoadResult>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,12 +48,30 @@ pub struct PreviewImage {
     pub byte_len: usize,
 }
 
+#[derive(Clone)]
 pub enum PreviewLoadResult {
     Directory,
     UnsupportedType(String),
     TooLarge { size: u64, max_size: u64 },
     Error(String),
     Image(PreviewImage),
+}
+
+#[derive(Debug)]
+pub struct LoadedPreviewImage {
+    bytes: Arc<[u8]>,
+    byte_len: usize,
+    color_image: egui::ColorImage,
+    image_size: [usize; 2],
+}
+
+#[derive(Debug)]
+pub enum LoadedPreviewResult {
+    Directory,
+    UnsupportedType(String),
+    TooLarge { size: u64, max_size: u64 },
+    Error(String),
+    Image(LoadedPreviewImage),
 }
 
 impl Default for PreviewCache {
@@ -103,11 +120,31 @@ impl PreviewCache {
     pub fn cached_bytes(&self, path: &VirtualPath) -> Option<Arc<[u8]>> {
         self.entries
             .get(&path.render())
-            .map(|entry| Arc::clone(&entry.bytes))
+            .and_then(|entry| entry.bytes.as_ref().map(Arc::clone))
+    }
+
+    #[must_use]
+    pub fn has_cached_result(&self, path: &VirtualPath) -> bool {
+        self.entries
+            .get(&path.render())
+            .is_some_and(|entry| entry.result.is_some())
+    }
+
+    pub fn cached_result(&mut self, path: &VirtualPath) -> Option<PreviewLoadResult> {
+        let key = path.render();
+        let result = self
+            .entries
+            .get(&key)
+            .and_then(|entry| entry.result.clone());
+        if result.is_some() {
+            self.touch(&key);
+        }
+        result
     }
 
     // ui[impl preview.supports-image-files]
     // ui[impl preview.cache.bounds-memory-use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_preview_for_entry(
         &mut self,
         ctx: &egui::Context,
@@ -132,54 +169,74 @@ impl PreviewCache {
             };
         }
 
+        if let Some(result) = self.cached_result(path) {
+            return result;
+        }
+
         let bytes = match self.get_or_load_file_bytes(archive, path) {
             Ok(bytes) => bytes,
             Err(error) => return PreviewLoadResult::Error(error.to_string()),
         };
 
-        let key = path.render();
         let file_name = entry.name.clone();
         let max_texture_side = ctx.input(|input| input.max_texture_side);
-        let preview_image = if let Some(entry) = self.entries.get_mut(&key) {
-            if let Some(texture) = entry.texture.clone() {
-                PreviewImage {
-                    texture,
-                    image_size: entry.image_size.unwrap_or([0, 0]),
-                    byte_len: entry.byte_len,
-                }
-            } else {
-                let (color_image, image_size) = match decode_image(
-                    &file_name,
-                    bytes.as_ref(),
-                    max_texture_side,
-                ) {
-                    Ok(decoded) => decoded,
-                    Err(error) => return PreviewLoadResult::Error(error.to_string()),
-                };
+        let (color_image, image_size) = match decode_image(&file_name, bytes.as_ref(), max_texture_side)
+        {
+            Ok(decoded) => decoded,
+            Err(error) => return PreviewLoadResult::Error(error.to_string()),
+        };
+        self.store_loaded_result(
+            ctx,
+            path,
+            LoadedPreviewResult::Image(LoadedPreviewImage {
+                byte_len: bytes.len(),
+                bytes,
+                color_image,
+                image_size,
+            }),
+        )
+    }
+
+    pub fn store_loaded_result(
+        &mut self,
+        ctx: &egui::Context,
+        path: &VirtualPath,
+        loaded: LoadedPreviewResult,
+    ) -> PreviewLoadResult {
+        let key = path.render();
+        let (bytes, byte_len, cached) = match loaded {
+            LoadedPreviewResult::Directory => (None, 0, PreviewLoadResult::Directory),
+            LoadedPreviewResult::UnsupportedType(reason) => {
+                (None, 0, PreviewLoadResult::UnsupportedType(reason))
+            }
+            LoadedPreviewResult::TooLarge { size, max_size } => {
+                (None, 0, PreviewLoadResult::TooLarge { size, max_size })
+            }
+            LoadedPreviewResult::Error(error) => (None, 0, PreviewLoadResult::Error(error)),
+            LoadedPreviewResult::Image(image) => {
                 let texture = ctx.load_texture(
                     format!("preview:{key}"),
-                    color_image,
+                    image.color_image,
                     egui::TextureOptions::LINEAR,
                 );
-                entry.texture = Some(texture.clone());
-                entry.image_size = Some(image_size);
-                PreviewImage {
-                    texture,
-                    image_size,
-                    byte_len: entry.byte_len,
-                }
+                (
+                    Some(image.bytes),
+                    image.byte_len,
+                    PreviewLoadResult::Image(PreviewImage {
+                        texture,
+                        image_size: image.image_size,
+                        byte_len: image.byte_len,
+                    }),
+                )
             }
-        } else {
-            return PreviewLoadResult::Error(
-                "Preview cache lost the loaded file bytes unexpectedly.".to_string(),
-            );
         };
-
+        self.insert_entry(key.clone(), bytes, byte_len, Some(cached.clone()));
         self.touch(&key);
-        PreviewLoadResult::Image(preview_image)
+        cached
     }
 
     // ui[impl preview.cache.reuses-loaded-file-bytes]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_or_load_file_bytes(
         &mut self,
         archive: &BackupArchive,
@@ -201,21 +258,38 @@ impl PreviewCache {
 
         let bytes = loader()?;
         let byte_len = bytes.len();
-        self.ensure_capacity_for(byte_len);
-
         let bytes = Arc::<[u8]>::from(bytes);
-        self.entries.insert(
+        self.insert_entry(
             key.clone(),
+            Some(Arc::clone(&bytes)),
+            byte_len,
+            None,
+        );
+        self.touch(&key);
+        Ok(bytes)
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: String,
+        bytes: Option<Arc<[u8]>>,
+        byte_len: usize,
+        result: Option<PreviewLoadResult>,
+    ) {
+        if let Some(existing) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(existing.byte_len);
+            self.lru.retain(|existing_key| existing_key != &key);
+        }
+        self.ensure_capacity_for(byte_len);
+        self.entries.insert(
+            key,
             PreviewCacheEntry {
-                bytes: Arc::clone(&bytes),
+                bytes,
                 byte_len,
-                texture: None,
-                image_size: None,
+                result,
             },
         );
         self.used_bytes += byte_len;
-        self.touch(&key);
-        Ok(bytes)
     }
 
     fn ensure_capacity_for(&mut self, incoming_bytes: usize) {
@@ -232,6 +306,45 @@ impl PreviewCache {
     fn touch(&mut self, key: &str) {
         self.lru.retain(|existing| existing != key);
         self.lru.push_back(key.to_string());
+    }
+}
+
+pub fn load_preview_result(
+    archive: &BackupArchive,
+    path: &VirtualPath,
+    entry: &DirectoryEntry,
+    max_texture_side: usize,
+) -> LoadedPreviewResult {
+    if entry.kind != EntryKind::File {
+        return LoadedPreviewResult::Directory;
+    }
+
+    if !is_previewable_image_name(&entry.name) {
+        return LoadedPreviewResult::UnsupportedType(
+            "Only image previews are enabled for now.".to_string(),
+        );
+    }
+
+    if entry.size > DEFAULT_MAX_PREVIEW_FILE_BYTES {
+        return LoadedPreviewResult::TooLarge {
+            size: entry.size,
+            max_size: DEFAULT_MAX_PREVIEW_FILE_BYTES,
+        };
+    }
+
+    let bytes = match archive.read_virtual_file_bytes(path) {
+        Ok(bytes) => Arc::<[u8]>::from(bytes),
+        Err(error) => return LoadedPreviewResult::Error(error.to_string()),
+    };
+
+    match decode_image(&entry.name, bytes.as_ref(), max_texture_side) {
+        Ok((color_image, image_size)) => LoadedPreviewResult::Image(LoadedPreviewImage {
+            byte_len: bytes.len(),
+            bytes,
+            color_image,
+            image_size,
+        }),
+        Err(error) => LoadedPreviewResult::Error(error.to_string()),
     }
 }
 

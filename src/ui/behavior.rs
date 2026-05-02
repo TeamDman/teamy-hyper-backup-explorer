@@ -75,6 +75,11 @@ impl<'a> HyperBackupUiBehavior<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HyperBackupUiAction {
+    RequestSelection {
+        path: VirtualPath,
+        entry: DirectoryEntry,
+        request: SelectionRequest,
+    },
     ChangeIndication {
         virtual_paths: Vec<VirtualPath>,
         indication: String,
@@ -122,7 +127,7 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
             // ui[impl layout.includes-backup-tree-pane]
             // ui[impl tree.rooted-at-virtual-root]
             HyperBackupUiPane::BackupTree => {
-                draw_backup_tree_pane(ui, self.archive, self.state.backup_tree_mut());
+                draw_backup_tree_pane(ui, self.archive, self.state.backup_tree_mut(), self.actions);
             }
             // ui[impl layout.includes-preview-workspace-pane]
             HyperBackupUiPane::PreviewWorkspace => {
@@ -131,6 +136,11 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                     .backup_tree()
                     .most_recently_selected_entry()
                     .cloned();
+                let pending_selection_path = self
+                    .state
+                    .backup_tree()
+                    .pending_selection_path()
+                    .map(ToOwned::to_owned);
                 let selected_entries = self.state.backup_tree().selected_entries();
                 let (preview_cache, preview_workspace) =
                     self.state.preview_cache_and_workspace_mut();
@@ -138,6 +148,7 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                     ui,
                     self.archive,
                     latest_selection.as_ref(),
+                    pending_selection_path.as_deref(),
                     &selected_entries,
                     preview_cache,
                     preview_workspace,
@@ -155,6 +166,7 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                 self.archive,
                 self.state.backup_tree_mut(),
                 self.projection,
+                self.actions,
             ),
             // ui[impl layout.includes-queue-pane]
             HyperBackupUiPane::ExtractionQueue => {
@@ -208,6 +220,7 @@ fn draw_backup_tree_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
     tree_state: &mut BackupTreeState,
+    actions: &mut Vec<HyperBackupUiAction>,
 ) {
     let root = VirtualPath::default();
 
@@ -216,10 +229,11 @@ fn draw_backup_tree_pane(
     ui.separator();
     tree_state.ensure_loaded(archive, &root);
 
-    egui::ScrollArea::vertical()
+    let output = egui::ScrollArea::vertical()
         .id_salt("backup_tree_scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .vertical_scroll_offset(tree_state.scroll_offset_y())
+        .show_viewport(ui, |ui, _viewport| {
             if let Some(error) = tree_state.load_error(&root) {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
@@ -235,9 +249,10 @@ fn draw_backup_tree_pane(
             }
 
             for visible_entry in &visible_entries {
-                draw_tree_row(ui, archive, tree_state, &visible_entries, visible_entry);
+                draw_tree_row(ui, archive, tree_state, &visible_entries, visible_entry, actions);
             }
         });
+    tree_state.set_scroll_offset_y(output.state.offset.y);
 }
 
 fn draw_extraction_queue_pane(
@@ -358,6 +373,7 @@ fn draw_indicated_items_pane(
     archive: &BackupArchive,
     tree_state: &mut BackupTreeState,
     projection: Option<&EventProjection>,
+    actions: &mut Vec<HyperBackupUiAction>,
 ) {
     ui.label("Indicated items");
     ui.separator();
@@ -380,7 +396,7 @@ fn draw_indicated_items_pane(
                 egui::CollapsingHeader::new(indication)
                     .default_open(true)
                     .show(ui, |ui| {
-                        draw_indicated_item_node(ui, archive, tree_state, &node);
+                        draw_indicated_item_node(ui, archive, tree_state, &node, actions);
                     });
             }
         });
@@ -444,22 +460,36 @@ fn draw_indicated_item_node(
     archive: &BackupArchive,
     tree_state: &mut BackupTreeState,
     node: &IndicatedItemNode,
+    actions: &mut Vec<HyperBackupUiAction>,
 ) {
     for (name, child) in &node.children {
         if child.children.is_empty() && child.files.len() == 1 {
             let path = &child.files[0];
             let selected = tree_state.is_selected(path);
-            if ui.selectable_label(selected, name).clicked()
+            let pending = tree_state.is_pending_selection(path);
+            let button = egui::Button::new(name).selected(selected).fill(if pending {
+                ui.visuals().warn_fg_color.gamma_multiply(0.18)
+            } else {
+                egui::Color32::TRANSPARENT
+            });
+            if ui.add(button).clicked()
                 && let Ok(entry) = archive.resolve_entry(path)
             {
-                tree_state.select_only(path.clone(), entry);
+                actions.push(HyperBackupUiAction::RequestSelection {
+                    path: path.clone(),
+                    entry,
+                    request: SelectionRequest {
+                        toggle: false,
+                        range: false,
+                    },
+                });
             }
             continue;
         }
 
         egui::CollapsingHeader::new(name)
             .default_open(false)
-            .show(ui, |ui| draw_indicated_item_node(ui, archive, tree_state, child));
+            .show(ui, |ui| draw_indicated_item_node(ui, archive, tree_state, child, actions));
     }
 }
 
@@ -467,6 +497,7 @@ fn draw_preview_workspace_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
     latest_selection: Option<&SelectedEntry>,
+    pending_selection_path: Option<&str>,
     selected_entries: &[SelectedEntry],
     preview_cache: &mut PreviewCache,
     preview_workspace: &mut PreviewWorkspaceState,
@@ -482,6 +513,9 @@ fn draw_preview_workspace_pane(
         ui.set_min_height(260.0);
         ui.label("Focused preview");
         ui.label("This follows the most recently selected item.");
+        if let Some(pending_selection_path) = pending_selection_path {
+            ui.small(format!("Loading preview for {pending_selection_path}"));
+        }
         if let Some(selection) = latest_selection {
             ui.monospace(selection.path().render());
             ui.separator();
@@ -718,8 +752,9 @@ fn draw_tree_row(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
     tree_state: &mut BackupTreeState,
-    visible_entries: &[VisibleTreeEntry],
+    _visible_entries: &[VisibleTreeEntry],
     visible_entry: &VisibleTreeEntry,
+    actions: &mut Vec<HyperBackupUiAction>,
 ) {
     let selection_request = ui.input(|input| SelectionRequest {
         toggle: input.modifiers.ctrl || input.modifiers.command,
@@ -747,6 +782,7 @@ fn draw_tree_row(
         let label = tree_label(visible_entry.entry());
         let size_fraction = tree_state.sibling_size_fraction(visible_entry.path(), visible_entry.entry());
         let selected = tree_state.is_selected(visible_entry.path());
+        let pending = tree_state.is_pending_selection(visible_entry.path());
         let desired_size = egui::vec2(
             ui.available_width(),
             ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button)),
@@ -757,6 +793,12 @@ fn draw_tree_row(
             if selected {
                 ui.painter()
                     .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill.gamma_multiply(0.4));
+            } else if pending {
+                ui.painter().rect_filled(
+                    rect,
+                    2.0,
+                    ui.visuals().warn_fg_color.gamma_multiply(0.18),
+                );
             } else if response.hovered() {
                 ui.painter().rect_filled(
                     rect,
@@ -773,6 +815,8 @@ fn draw_tree_row(
                 );
                 let fill_color = if selected {
                     ui.visuals().selection.bg_fill.gamma_multiply(0.8)
+                } else if pending {
+                    ui.visuals().warn_fg_color.gamma_multiply(0.4)
                 } else {
                     ui.visuals().widgets.active.weak_bg_fill.gamma_multiply(0.7)
                 };
@@ -781,6 +825,8 @@ fn draw_tree_row(
 
             let text_color = if selected {
                 ui.visuals().selection.stroke.color
+            } else if pending {
+                ui.visuals().warn_fg_color
             } else {
                 ui.visuals().text_color()
             };
@@ -794,12 +840,11 @@ fn draw_tree_row(
         }
 
         if response.clicked() {
-            tree_state.apply_selection(
-                visible_entry.path(),
-                visible_entry.entry(),
-                selection_request,
-                visible_entries,
-            );
+            actions.push(HyperBackupUiAction::RequestSelection {
+                path: visible_entry.path().clone(),
+                entry: visible_entry.entry().clone(),
+                request: selection_request,
+            });
         }
     });
 
@@ -827,13 +872,23 @@ fn tree_label(entry: &DirectoryEntry) -> String {
 
 fn draw_preview_contents(
     ui: &mut egui::Ui,
-    archive: &BackupArchive,
+    _archive: &BackupArchive,
     preview_cache: &mut PreviewCache,
     preview_workspace: &mut PreviewWorkspaceState,
     path: &VirtualPath,
     entry: &DirectoryEntry,
 ) {
-    match preview_cache.load_preview_for_entry(ui.ctx(), archive, path, entry) {
+    if entry.kind != EntryKind::File {
+        ui.label("Directory selected. File previews are shown only for files.");
+        return;
+    }
+
+    let Some(result) = preview_cache.cached_result(path) else {
+        ui.small("Preview is still being prepared.");
+        return;
+    };
+
+    match result {
         PreviewLoadResult::Directory => {
             ui.label("Directory selected. File previews are shown only for files.");
         }
