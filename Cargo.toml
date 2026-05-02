@@ -35,6 +35,8 @@ eframe = "0.33"
 egui_tiles = "0.14.1"
 image = { version = "0.25.9", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 lz4_flex = "0.11"
+brotli-decompressor = "4.0.3"
+snap = "1.1.1"
 zune-jpeg = "0.5.15"
 
 [target.'cfg(windows)'.dependencies]

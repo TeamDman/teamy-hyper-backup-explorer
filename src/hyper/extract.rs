@@ -18,6 +18,7 @@ use crate::hyper::vfs::VirtualPath;
 use eyre::Context;
 use eyre::Result;
 use eyre::bail;
+use lz4_flex::block::decompress;
 use lz4_flex::block::decompress_size_prepended;
 use lz4_flex::block::decompress_with_dict;
 use md5::Digest;
@@ -321,6 +322,12 @@ fn try_lz4_transform(
     for expected_size in expected_sizes {
         for skip in 0..=32.min(raw_chunk_bytes.len()) {
             let candidate = &raw_chunk_bytes[skip..];
+            if let Ok(bytes) = decompress(candidate, usize::try_from(expected_size)?)
+                && candidate_bytes_match(candidate_record, &bytes)?
+            {
+                return Ok(bytes);
+            }
+
             let mut size_prefixed = Vec::with_capacity(4 + candidate.len());
             size_prefixed.extend_from_slice(&expected_size.to_le_bytes());
             size_prefixed.extend_from_slice(candidate);
@@ -543,6 +550,7 @@ mod tests {
     use crate::hyper::index::ResolvedChunkRef;
     use crate::hyper::sqlite::CandidateChunkManifest;
     use crate::hyper::sqlite::CandidateChunkRecord;
+    use lz4_flex::block::compress;
     use lz4_flex::block::compress_prepend_size;
     use md5::Digest;
     use md5::Md5;
@@ -650,6 +658,56 @@ mod tests {
             None,
         )
             .expect("lz4 transform should succeed for flagged chunk");
+        assert_eq!(transformed, jpegish);
+        assert!(looks_like_image_header(&source, &transformed));
+    }
+
+    #[test]
+    fn flagged_chunks_can_lz4_transform_raw_block_into_image_bytes() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let bucket_data_dir = temp_dir.path().join("bucket_data");
+        let chunk_index_dir = temp_dir.path().join("chunk_index");
+        std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
+        std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+
+        let source = VirtualPath::default()
+            .resolve("/photo/example.jpg")
+            .expect("path should resolve");
+        let jpegish = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+        let raw_chunk = compress(&jpegish);
+        let mut output = Vec::new();
+        let copy_state = CopyState {
+            chunk_index_dir: &chunk_index_dir,
+            bucket_data_dir: &bucket_data_dir,
+            source: &source,
+            initial_size: u64::try_from(jpegish.len()).expect("len fits u64"),
+            target_label: "memory buffer",
+            candidate_manifest: None,
+            next_candidate_record_index: 0,
+            lz4_dict: Vec::new(),
+            output: &mut output,
+        };
+        let resolved = ResolvedChunkRef {
+            bucket_segment_id: 0,
+            bucket_id: 24,
+            flags: 0x01,
+            index_entry: BucketIndexEntry {
+                chunk_size: u32::try_from(raw_chunk.len()).expect("len fits u32"),
+                bucket_offset: 0,
+                original_size: u32::try_from(jpegish.len()).expect("len fits u32"),
+                checksum: [0_u8; 16],
+                trailer: None,
+            },
+        };
+
+        let transformed = transform_chunk_bytes(
+            &copy_state,
+            u64::try_from(jpegish.len()).expect("len fits u64"),
+            &resolved,
+            &raw_chunk,
+            None,
+        )
+        .expect("raw-block lz4 transform should succeed for flagged chunk");
         assert_eq!(transformed, jpegish);
         assert!(looks_like_image_header(&source, &transformed));
     }

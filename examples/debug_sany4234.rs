@@ -1,8 +1,10 @@
+use brotli_decompressor::Decompressor;
 use eyre::Result;
 use lz4_flex::block::decompress;
 use lz4_flex::block::decompress_size_prepended;
 use md5::Digest;
 use md5::Md5;
+use snap::raw::Decoder as SnappyDecoder;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -129,34 +131,59 @@ fn probe_lz4_decode_variant(
     logical_size: u32,
     expected_md5: &[u8; 16],
 ) {
-        for skip in 0..=32.min(remapped.len()) {
-            let candidate = &remapped[skip..];
-            if let Ok(decoded) = decompress(candidate, usize::try_from(logical_size).expect("logical size fits usize")) {
-                let md5: [u8; 16] = Md5::digest(&decoded).into();
-                let head_len = 16.min(decoded.len());
-                println!(
-                    "    remap_probe raw_block label={label} skip={skip} decoded_len={} md5_match={} head={}",
-                    decoded.len(),
-                    md5 == *expected_md5,
-                    hex_bytes(&decoded[..head_len]),
-                );
-            }
+    for skip in 0..=32.min(remapped.len()) {
+        let candidate = &remapped[skip..];
+        if let Ok(decoded) = decompress(candidate, usize::try_from(logical_size).expect("logical size fits usize")) {
+            let md5: [u8; 16] = Md5::digest(&decoded).into();
+            let head_len = 16.min(decoded.len());
+            println!(
+                "    remap_probe raw_block label={label} skip={skip} decoded_len={} md5_match={} head={}",
+                decoded.len(),
+                md5 == *expected_md5,
+                hex_bytes(&decoded[..head_len]),
+            );
+        }
 
-            let mut size_prefixed = Vec::with_capacity(4 + candidate.len());
-            size_prefixed.extend_from_slice(&logical_size.to_le_bytes());
-            size_prefixed.extend_from_slice(candidate);
-            if let Ok(decoded) = decompress_size_prepended(&size_prefixed) {
-                let md5: [u8; 16] = Md5::digest(&decoded).into();
-                let head_len = 16.min(decoded.len());
-                println!(
-                    "    remap_probe size_prefixed label={label} skip={skip} decoded_len={} md5_match={} head={}",
-                    decoded.len(),
-                    md5 == *expected_md5,
-                    hex_bytes(&decoded[..head_len]),
-                );
-            }
+        let mut size_prefixed = Vec::with_capacity(4 + candidate.len());
+        size_prefixed.extend_from_slice(&logical_size.to_le_bytes());
+        size_prefixed.extend_from_slice(candidate);
+        if let Ok(decoded) = decompress_size_prepended(&size_prefixed) {
+            let md5: [u8; 16] = Md5::digest(&decoded).into();
+            let head_len = 16.min(decoded.len());
+            println!(
+                "    remap_probe size_prefixed label={label} skip={skip} decoded_len={} md5_match={} head={}",
+                decoded.len(),
+                md5 == *expected_md5,
+                hex_bytes(&decoded[..head_len]),
+            );
+        }
+
+        let mut snappy = SnappyDecoder::new();
+        if let Ok(decoded) = snappy.decompress_vec(candidate) {
+            let md5: [u8; 16] = Md5::digest(&decoded).into();
+            let head_len = 16.min(decoded.len());
+            println!(
+                "    remap_probe snappy_raw label={label} skip={skip} decoded_len={} md5_match={} head={}",
+                decoded.len(),
+                md5 == *expected_md5,
+                hex_bytes(&decoded[..head_len]),
+            );
+        }
+
+        let mut brotli_reader = Decompressor::new(candidate, 4096);
+        let mut decoded = Vec::new();
+        if brotli_reader.read_to_end(&mut decoded).is_ok() {
+            let md5: [u8; 16] = Md5::digest(&decoded).into();
+            let head_len = 16.min(decoded.len());
+            println!(
+                "    remap_probe brotli_raw label={label} skip={skip} decoded_len={} md5_match={} head={}",
+                decoded.len(),
+                md5 == *expected_md5,
+                hex_bytes(&decoded[..head_len]),
+            );
         }
     }
+}
 
 fn probe_lz4_remaps(raw_chunk: &[u8], logical_size: u32, expected_md5: &[u8; 16]) {
     probe_lz4_decode_variant("identity", raw_chunk, logical_size, expected_md5);
@@ -178,6 +205,14 @@ fn probe_lz4_remaps(raw_chunk: &[u8], logical_size: u32, expected_md5: &[u8; 16]
             .map(|byte| byte.wrapping_sub(key))
             .collect::<Vec<_>>();
         probe_lz4_decode_variant(&format!("sub_{key:02X}"), &remapped, logical_size, expected_md5);
+    }
+
+    for key in 0_u8..=255 {
+        let remapped = raw_chunk
+            .iter()
+            .map(|byte| byte.wrapping_add(key))
+            .collect::<Vec<_>>();
+        probe_lz4_decode_variant(&format!("add_{key:02X}"), &remapped, logical_size, expected_md5);
     }
 
     let mut cumulative_raw = Vec::with_capacity(raw_chunk.len());
@@ -251,6 +286,54 @@ fn probe_trailer_seeded_remaps(
         .map(|(index, byte)| *byte ^ seed_le[index % seed_le.len()])
         .collect::<Vec<_>>();
     probe_lz4_decode_variant("trailer_xor_le", &xor_seed_le, logical_size, expected_md5);
+}
+
+fn probe_repeating_seed_remaps(
+    label_prefix: &str,
+    raw_chunk: &[u8],
+    logical_size: u32,
+    expected_md5: &[u8; 16],
+    seed: &[u8],
+) {
+    if seed.is_empty() {
+        return;
+    }
+
+    let xor_seed = raw_chunk
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| *byte ^ seed[index % seed.len()])
+        .collect::<Vec<_>>();
+    probe_lz4_decode_variant(
+        &format!("{label_prefix}_xor"),
+        &xor_seed,
+        logical_size,
+        expected_md5,
+    );
+
+    let add_seed = raw_chunk
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| byte.wrapping_add(seed[index % seed.len()]))
+        .collect::<Vec<_>>();
+    probe_lz4_decode_variant(
+        &format!("{label_prefix}_add"),
+        &add_seed,
+        logical_size,
+        expected_md5,
+    );
+
+    let sub_seed = raw_chunk
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| byte.wrapping_sub(seed[index % seed.len()]))
+        .collect::<Vec<_>>();
+    probe_lz4_decode_variant(
+        &format!("{label_prefix}_sub"),
+        &sub_seed,
+        logical_size,
+        expected_md5,
+    );
 }
 
 fn render_resolution(
@@ -424,18 +507,36 @@ fn main() -> Result<()> {
                         .and_then(|manifest| manifest.records.first())
                 {
                     probe_lz4_remaps(&bytes, record.logical_size, &record.md5);
-                    if let Some(trailer) = layout_d_index_offset
-                        .map(|bucket_index_offset| {
-                            read_bucket_index_extra_u32(
-                                archive.backup_root(),
-                                resolved.bucket_segment_id,
-                                resolved.bucket_id,
-                                bucket_index_offset,
-                            )
-                        })
-                        .transpose()?
-                        .flatten()
-                    {
+                    probe_repeating_seed_remaps(
+                        "stored_md5",
+                        &bytes,
+                        record.logical_size,
+                        &record.md5,
+                        &resolved.index_entry.checksum,
+                    );
+                    probe_repeating_seed_remaps(
+                        "candidate_md5",
+                        &bytes,
+                        record.logical_size,
+                        &record.md5,
+                        &record.md5,
+                    );
+                    let trailer_seed = resolved.index_entry.trailer.or_else(|| {
+                        layout_d_index_offset
+                            .map(|bucket_index_offset| {
+                                read_bucket_index_extra_u32(
+                                    archive.backup_root(),
+                                    resolved.bucket_segment_id,
+                                    resolved.bucket_id,
+                                    bucket_index_offset,
+                                )
+                            })
+                            .transpose()
+                            .ok()
+                            .flatten()
+                            .flatten()
+                    });
+                    if let Some(trailer) = trailer_seed {
                         probe_trailer_seeded_remaps(
                             &bytes,
                             record.logical_size,

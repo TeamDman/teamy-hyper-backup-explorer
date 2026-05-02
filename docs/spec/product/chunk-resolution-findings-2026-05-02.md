@@ -356,6 +356,223 @@ Implication:
 - the old public `AES-CBC decrypt -> LZ4 decompress` reference path is not directly usable on this sample,
 - so the remaining `layout_d` work cannot currently assume that `vkey.db`-driven decryption is available.
 
+### 12. Some `candidate_chunk` rows are short non-record blobs and must be ignored
+
+The file `/photo/2009-cp-queens-2b-reviewed/dscf1758.jpg` initially failed before chunk resolution with:
+
+```text
+Candidate chunk manifest 2241371 has 12 bytes, which is not divisible by 40
+```
+
+Direct inspection of the live database showed that `cand_id=2241371` is not a chunk-record manifest at all:
+
+```text
+(2241371, 12, '46494C45000000000001A71B')
+```
+
+That blob begins with `FILE` and is only 12 bytes long.
+
+Validated behavior after changing the loader to ignore short non-record blobs:
+
+- the file now loads with `candidate_manifest=NONE`,
+- the debug path resolves it through `first.segmented_aux_direct`, and
+- the real copy path succeeds end-to-end.
+
+Representative result:
+
+```text
+Copied /photo/2009-cp-queens-2b-reviewed/dscf1758.jpg to C:\temp\teamy-hyper-copy-check\dscf1758.jpg
+```
+
+Implication:
+
+- not every `candidate_chunk.cand_chunks` blob is a 40-byte repeated manifest,
+- short blobs should be treated as unusable candidate metadata rather than fatal parse errors.
+
+### 13. `layout_e` also carried a real segment id that the parser was dropping
+
+The Samsung file `/photo/2021-pics-from-marias-samsung-S21-phone/20210802_185133.jpg` was re-probed after the `layout_d` fix.
+
+Earlier observed behavior on the stale `layout_e` parser:
+
+```text
+resolved_by=second.layout_e bucket=0/11 bucket_off=0x294102A chunk_size=7949 original_size=7949 flags=0x01
+head=79-76-34-0A-B4-CD-B1-9B-BD-97-80-43-9D-0C-DC-C5
+```
+
+The second-level descriptor bytes for that chunk were:
+
+```text
+second_level=00-00-00-00-00-00-00-00-00-00-00-01-DF-C0-98-32-00-00-00-15-0B-00-02-91-60-00-00-00-00
+```
+
+The previously ignored bytes `16..19` (`0x00000015`) turned out to be a real bucket segment id, analogous to the earlier `layout_d` bug.
+
+Validated behavior after preserving that segment id in `layout_e`:
+
+```text
+resolved_by=second.layout_e bucket=21/11 bucket_off=0x28F835E chunk_size=7471 original_size=7471 flags=0x01
+head=2C-09-91-4D-28-3D-05-38-90-7E-DF-9F-E7-D0-37-B5
+```
+
+This was confirmed both by a focused nonzero-segment test and by the real `open`/`copy` path, whose error changed from the old segment-0 chunk to the corrected segment-21 chunk:
+
+```text
+Unsupported transformed chunk in /photo/2021-pics-from-marias-samsung-S21-phone/20210802_185133.jpg: chunk_size=7471 original_size=7471 flags=0x01; decrypt/decompress support for flagged chunks is not implemented yet
+no supported LZ4 framing matched the raw chunk bytes
+```
+
+Additional checks on the corrected segment-21 bytes:
+
+- candidate metadata is present and aligned,
+- common decompression probes on the first corrected chunk still fail (`zlib`, `gzip`, `bz2`, `lzma`),
+- the same common decompressor sweep on the first three corrected chunks concatenated in order also fails,
+- adding plain raw-block LZ4 support to the extractor was valid and covered by unit tests, but the live Samsung file still fails on the corrected `segment 21` bytes,
+- direct byte-remap probes against the first corrected chunk also miss the candidate MD5 (`xor`, `sub`, `add`, cumulative variants),
+- `add`-remap plus the existing LZ4 probe family also produced no candidate-MD5 match,
+- the first corrected chunk head contains no common framing signatures at small offsets (`LZ4 frame`, `zstd`, `gzip`, `zlib`, `bz2`, `xz`),
+- the first corrected chunk has all 256 byte values present with measured entropy `7.954771` bits/byte,
+- the corrected bytes still contain no obvious `FF-D8-FF`, `JFIF`, or `Exif` signatures.
+
+Cross-check on a second Samsung `layout_e` / `flags=0x01` file:
+
+- `/photo/2021-pics-from-marias-samsung-S21-phone/20210802_193255.jpg` also resolves through corrected `second.layout_e`, but to `bucket=25/49 bucket_off=0x175BF0 chunk_size=7646 original_size=7646 flags=0x01`,
+- its candidate metadata is also aligned (`cand_id=2237115`, first logical size `7755`),
+- its first corrected chunk is materially less random than `20210802_185133.jpg`: `213` unique byte values, entropy `7.027426` bits/byte, and frequent `0xFE`/`0xFD` marker bytes,
+- representative head bytes are highly structured rather than opaque noise:
+
+```text
+8B-8C-8C-8A-FE-89-01-8A-8A-FE-8B-55-8E-90-91-93
+```
+
+- direct non-LZ4 remap probes on that structured first chunk also miss the candidate MD5 (`xor`, `add`, `sub`, cumulative variants),
+- several explicit marker-expansion hypotheses also miss (`repeat next`, `repeat previous`, simple monotonic runs, previous-byte-plus-delta variants),
+- across the first 13 resolved chunks of this same file, `candidate.logical_size - raw_chunk_len` varies in both directions (for example `+109`, `+2319`, `-489`, `-2022`, `+1249`, `-366`),
+- the frequent `0xFD`/`0xFE` bytes therefore do not currently look like a simple fixed expansion counter or straightforward local RLE scheme,
+- despite that more structured shape, the live copy path still fails at the same extractor boundary:
+
+```text
+Unsupported transformed chunk in /photo/2021-pics-from-marias-samsung-S21-phone/20210802_193255.jpg: chunk_size=7646 original_size=7646 flags=0x01; decrypt/decompress support for flagged chunks is not implemented yet
+no supported LZ4 framing matched the raw chunk bytes
+```
+
+Implication:
+
+- `layout_e` had a real structural bug, and that bug is now fixed,
+- the Samsung `flags=0x01` failure is now confirmed to be a transform problem on the corrected bytes rather than a wrong-bucket-resolution problem,
+- the remaining `0x01` family does not currently look like a trivial framed compressor or simple per-byte remap layered over LZ4,
+- the `0x01` family is not uniformly high-entropy: at least one corrected sample is marker-heavy and structured,
+- but the structured sample also rules out the most obvious local marker/RLE interpretations, so the remaining transform likely has chunk-internal state or a less direct coding model than a fixed one-byte escape scheme.
+
+### 14. `layout_e` bucket records are also 32-byte records with raw-byte MD5 plus a trailing `u32`
+
+After the Samsung `layout_e` work was extended one step deeper, the pointed `Pool\0\<segment>\<bucket>.index` offsets were inspected as 32-byte records rather than legacy 28-byte records.
+
+Representative corrected `layout_e` record for `/photo/2021-pics-from-marias-samsung-S21-phone/20210802_185133.jpg`:
+
+```text
+00001d2f028f835e00001d2f5f3997db60b1384f2fec38c628093c69d2d52efb
+```
+
+Representative corrected `layout_e` record for `/photo/2021-pics-from-marias-samsung-S21-phone/20210802_193255.jpg`:
+
+```text
+00001dde00175bf000001dde420bc970a9b1a00199999a6f48d13fa1fb1d04e4
+```
+
+Validated observations:
+
+- the first 12 bytes are still `chunk_size`, `bucket_offset`, and `original_size`,
+- bytes `12..27` are the MD5 of the stored raw chunk bytes,
+- bytes `28..31` are an additional `u32` trailer field,
+- consecutive `layout_e` offsets also advance by `0x20`, not `0x1C`.
+
+This behavior now matches the already validated `layout_d` observation that some transformed families use 32-byte bucket-index records rather than the earlier assumed 28-byte legacy entry shape.
+
+### 15. The extra `layout_e` trailer field still has no confirmed transform meaning
+
+The newly preserved `layout_e` trailer was compared and probed in several ways:
+
+- it does not collapse into the candidate CRC32 via simple `xor`, `add`, or `sub`,
+- using the trailer as a repeating remap seed before the current LZ4-family probes produced no candidate-MD5 hit,
+- using trailer-derived single-byte seeds as initial state for cumulative predictor probes also produced no candidate-MD5 hit.
+
+Additional expanded probe results on the structured Samsung sample `/photo/2021-pics-from-marias-samsung-S21-phone/20210802_193255.jpg`:
+
+- raw Snappy probes produced no candidate-MD5 hit,
+- raw Brotli probes produced many decodes, but none matched the candidate MD5 or a JPEG header,
+- concatenating the first three raw `flags=0x01` chunks still produced no common framing signatures (`LZ4 frame`, `zstd`, `gzip`, `zlib`, `bz2`, `xz`, `jpeg`) at the stream head.
+
+Implication:
+
+- `layout_e` is now structurally modeled more accurately than before,
+- but the remaining `flags=0x01` failure is still a genuine transform-family gap rather than a wrong-segment or wrong-entry-width bug.
+
+### 16. The candidate `next_logical_size` field behaves like forward-linked sequential metadata
+
+The structured Samsung sample `/photo/2021-pics-from-marias-samsung-S21-phone/20210802_193255.jpg` was also checked for relationships between adjacent 40-byte candidate records.
+
+Validated observation on the sampled manifest chain:
+
+- for each inspected record, `next_logical_size` matched the following record's `logical_size`,
+- this relationship held across the sampled sequential chunk records rather than only on the first pair,
+- extractor logic still does not currently consume this field for transform decoding.
+
+Implication:
+
+- `next_logical_size` is not random padding,
+- it appears to be real sequencing metadata within the candidate manifest,
+- but it still does not explain the unknown `flags=0x01` transform by itself.
+
+### 17. External comparison against the official Synology tool is still blocked
+
+Several attempts were made to acquire or locate Synology's own Windows Hyper Backup Explorer for cross-comparison.
+
+Validated results:
+
+- no local official Hyper Backup Explorer installation or executable was found via command discovery,
+- `winget search "Hyper Backup Explorer"` returned no matching package,
+- Synology's archive pages do list `HyperBackupExplorer-3.0.1-0156-windows.zip`,
+- direct `Invoke-WebRequest` and `curl.exe` download attempts for that Windows zip returned CloudFront `403` HTML instead of the archive payload.
+
+Implication:
+
+- an official-tool behavioral comparison is still unavailable in the current environment,
+- this remains one of the cleanest outside checks for the unresolved transform families.
+
+### 18. No plaintext workspace copies were found for the failing Samsung images
+
+The workspace was searched for direct copies of the failing Samsung files that could act as known-good outputs.
+
+Validated result:
+
+- no plaintext copies of `/photo/2021-pics-from-marias-samsung-S21-phone/20210802_185133.jpg`, `/photo/2021-pics-from-marias-samsung-S21-phone/20210802_193255.jpg`, or `SANY4234.JPG` were found in the current workspace roots.
+
+Implication:
+
+- MD5 and structural heuristics remain the main validation signals for the failing transformed chunks,
+- there is still no same-machine ground-truth JPEG available for byte-level diffing on those failing Samsung samples.
+
+## Current Progress And Blocker
+
+Current validated progress:
+
+- UI discovery now updates incrementally, flatten stays usable during long discovery, and `F2` random-entry selection is implemented,
+- CLI argument handling now defaults to the `ui` path when no args are provided,
+- the parser now accepts real `0x99` file-chunk records,
+- short non-record `candidate_chunk` blobs are treated as non-fatal metadata misses,
+- both `layout_d` and `layout_e` now preserve real nonzero segment ids,
+- both `layout_d` and `layout_e` now use their validated 32-byte bucket-record forms where applicable,
+- the extractor gained additional raw-block LZ4 handling and related focused tests,
+- end-to-end extraction is confirmed working for `/photo/2009-cp-queens-2b-reviewed/dscf1758.jpg` on the corrected path.
+
+Current blocker:
+
+- the remaining live extraction failures are no longer explained by wrong segment routing, wrong bucket-record width, or the previously tested common compressor/remap families,
+- the unresolved boundary is now specifically the transform semantics for at least `flags=0x01`, and likely also the related nonzero-flag transformed families `0x2A` and `0x6A`,
+- no positive transform discriminator has been found yet from LZ4 variants, common compressor sweeps, direct byte remaps, marker-expansion hypotheses, Snappy, Brotli, or trailer/checksum-seeded predictor probes,
+- official Synology-tool comparison is still blocked by download/access issues.
+
 ## Updated Interpretation
 
 The current failing families now split into at least four buckets:
@@ -370,12 +587,15 @@ The strongest updated conclusion is:
 - `chunk_size == original_size` is not sufficient evidence that a chunk is raw payload,
 - nonzero flags must currently be treated as a transformed or otherwise unsupported family,
 - `0x99` file-chunk records are real and should be parsed, and
+- short `candidate_chunk` blobs can be valid database rows without being chunk manifests,
+- `layout_e` also carries a real segment id that must be preserved,
 - `layout_d` now has a validated 32-byte bucket-record structure with stored-byte MD5 metadata, and
 - the remaining extraction work now clearly includes both alternate file-chunk record families and transformed chunk handling.
 
 ## Updated Recommended Next Steps
 
-1. Thread the validated `layout_d` 32-byte entry structure through any remaining resolver or diagnostics code so this family is never silently truncated back to 28 bytes.
-2. Investigate whether the unknown trailing `u32` in `layout_d` participates in transform decoding rather than integrity checking.
-3. Treat `0x2A` and `0x6A` as sibling transformed families over the same corrected `layout_d` structure and compare their raw-byte behavior before adding new decode attempts.
-4. Continue treating `second.scan` as untrusted until stronger structural checks exist.
+1. Keep treating short `candidate_chunk` blobs as non-fatal metadata misses unless stronger evidence shows a second valid manifest encoding.
+2. Treat the corrected `layout_e` segment-21 Samsung bytes as the new source of truth for `flags=0x01` work; older segment-0 probe results are stale.
+3. Investigate whether the unknown trailing `u32` in `layout_d` participates in transform decoding rather than integrity checking.
+4. Treat `0x2A`, `0x6A`, and corrected `layout_e` `0x01` as three transform families on now-corrected bucket paths, and compare them before adding new decode attempts.
+5. Continue treating `second.scan` as untrusted until stronger structural checks exist.
