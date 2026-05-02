@@ -110,6 +110,11 @@ impl DirectoryEntry {
             },
         }
     }
+
+    #[must_use]
+    pub fn name_id(&self) -> Option<&[u8]> {
+        self.name_id.as_deref()
+    }
 }
 
 /// # Errors

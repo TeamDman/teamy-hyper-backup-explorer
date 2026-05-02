@@ -178,6 +178,11 @@ impl BackupArchive {
         self.backup_root.join("Pool").join("0")
     }
 
+    #[must_use]
+    pub(crate) fn candidate_chunk_db_path(&self) -> PathBuf {
+        self.backup_root.join("Config").join("candidate_chunk.db")
+    }
+
     /// # Errors
     ///
     /// This function will return an error if any required metadata file cannot
