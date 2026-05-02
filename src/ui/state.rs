@@ -3,7 +3,7 @@ use crate::hyper::DirectoryEntry;
 use crate::hyper::EntryKind;
 use crate::hyper::VirtualPath;
 use crate::ui::preview::PreviewCache;
-use crate::ui::preview::PreviewWorkspaceState;
+use eframe::egui;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -29,8 +29,53 @@ impl HyperBackupUiState {
         &self.preview_cache
     }
 
-    pub fn preview_parts_mut(&mut self) -> (&mut PreviewWorkspaceState, &mut PreviewCache) {
-        (&mut self.preview_workspace, &mut self.preview_cache)
+    pub fn preview_cache_and_workspace_mut(
+        &mut self,
+    ) -> (&mut PreviewCache, &mut PreviewWorkspaceState) {
+        (&mut self.preview_cache, &mut self.preview_workspace)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewWorkspaceState {
+    focused_path: Option<String>,
+    zoom_factor: f32,
+    pan: egui::Vec2,
+}
+
+impl Default for PreviewWorkspaceState {
+    fn default() -> Self {
+        Self {
+            focused_path: None,
+            zoom_factor: 1.0,
+            pan: egui::Vec2::ZERO,
+        }
+    }
+}
+
+impl PreviewWorkspaceState {
+    pub fn sync_to_path(&mut self, path: &VirtualPath) {
+        let path_key = path.render();
+        if self.focused_path.as_deref() != Some(path_key.as_str()) {
+            self.focused_path = Some(path_key);
+            self.zoom_factor = 1.0;
+            self.pan = egui::Vec2::ZERO;
+        }
+    }
+
+    #[must_use]
+    pub fn zoom_factor(&self) -> f32 {
+        self.zoom_factor
+    }
+
+    #[must_use]
+    pub fn pan(&self) -> egui::Vec2 {
+        self.pan
+    }
+
+    pub fn set_view(&mut self, zoom_factor: f32, pan: egui::Vec2) {
+        self.zoom_factor = zoom_factor.clamp(1.0, 24.0);
+        self.pan = pan;
     }
 }
 
@@ -99,6 +144,14 @@ impl VisibleTreeEntry {
 }
 
 impl BackupTreeState {
+    pub fn select_only(&mut self, path: VirtualPath, entry: DirectoryEntry) {
+        let key = path.render();
+        self.clear_selection();
+        self.upsert_selection(path, entry);
+        self.latest_selected = Some(key.clone());
+        self.selection_anchor = Some(key);
+    }
+
     pub fn ensure_loaded(&mut self, archive: &BackupArchive, path: &VirtualPath) -> bool {
         self.ensure_loaded_with(path, |path| archive.list_directory(path))
     }
@@ -193,6 +246,22 @@ impl BackupTreeState {
     #[must_use]
     pub fn is_expanded(&self, path: &VirtualPath) -> bool {
         path.render() == "/" || self.expanded_paths.contains(&path.render())
+    }
+
+    #[must_use]
+    pub fn sibling_size_fraction(&self, path: &VirtualPath, entry: &DirectoryEntry) -> Option<f32> {
+        if entry.size == 0 {
+            return None;
+        }
+        let parent = path.parent().unwrap_or_default();
+        let DirectoryLoadState::Loaded(entries) = self.loaded_directories.get(&parent.render())? else {
+            return None;
+        };
+        let total_size = entries.iter().map(|sibling| sibling.size).sum::<u64>();
+        if total_size == 0 {
+            return None;
+        }
+        Some((entry.size as f32 / total_size as f32).clamp(0.0, 1.0))
     }
 
     pub fn toggle_expanded(&mut self, archive: &BackupArchive, path: &VirtualPath) {

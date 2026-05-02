@@ -1,5 +1,6 @@
 mod app;
 mod behavior;
+mod cr2_preview;
 mod preview;
 mod state;
 

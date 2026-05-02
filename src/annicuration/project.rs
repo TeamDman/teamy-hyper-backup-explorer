@@ -24,8 +24,6 @@ const PROJECT_CONFIG_FILE: &str = "project.json";
 const PROJECT_EVENTS_FILE: &str = "events.ndjson";
 const RECENT_PROJECTS_FILE: &str = "recent-projects.json";
 const INDICATED_DIR: &str = "indicated";
-const MANIFESTS_DIR: &str = "manifests";
-const LOGS_DIR: &str = "logs";
 const PROJECT_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_PREVIEW_CACHE_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_DECOMPRESSION_CONCURRENCY_LIMIT: usize = 2;
@@ -228,7 +226,7 @@ impl AnnicurationProject {
     pub fn open(path: &Path) -> Result<Self> {
         let home = canonicalize_existing_dir(path)?;
         let config_path = home.join(PROJECT_CONFIG_FILE);
-        let config = read_project_config(&config_path)?;
+        let mut config = read_project_config(&config_path)?;
         ensure!(
             config.schema_version == PROJECT_SCHEMA_VERSION,
             "Unsupported project schema version {} in {}",
@@ -241,6 +239,9 @@ impl AnnicurationProject {
 
         let events_path = home.join(PROJECT_EVENTS_FILE);
         let events = read_events(&events_path)?;
+        replay_config_events(&mut config, &events);
+        validate_indication_list(&config.indication_presets)?;
+        validate_indication_list(&config.decompress_indications)?;
         let mut projection = EventProjection::default();
         for event in &events {
             projection.apply(event);
@@ -342,6 +343,40 @@ impl AnnicurationProject {
             occurred_at: now_timestamp(),
             indication: indication.to_string(),
         })
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if persistence fails.
+    pub fn remove_decompress_indication(&mut self, indication: &str) -> Result<()> {
+        validate_indication(indication)?;
+        let original_len = self.config.decompress_indications.len();
+        self.config
+            .decompress_indications
+            .retain(|existing| normalize_indication(existing) != normalize_indication(indication));
+        if self.config.decompress_indications.len() == original_len {
+            return Ok(());
+        }
+        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+        self.append_event(&ProjectEvent::DecompressIndicationRemoved {
+            occurred_at: now_timestamp(),
+            indication: indication.to_string(),
+        })
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if persistence fails.
+    pub fn set_decompress_indication_enabled(
+        &mut self,
+        indication: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        if enabled {
+            self.add_decompress_indication(indication)
+        } else {
+            self.remove_decompress_indication(indication)
+        }
     }
 
     /// # Errors
@@ -741,10 +776,9 @@ fn upsert_recent_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 fn create_project_dirs(home: &Path) -> Result<()> {
-    for directory in [INDICATED_DIR, MANIFESTS_DIR, LOGS_DIR] {
-        std::fs::create_dir_all(home.join(directory))
-            .wrap_err_with(|| format!("Failed to create project directory {directory}"))?;
-    }
+    let directory = INDICATED_DIR;
+    std::fs::create_dir_all(home.join(directory))
+        .wrap_err_with(|| format!("Failed to create project directory {directory}"))?;
     Ok(())
 }
 
@@ -769,6 +803,38 @@ fn read_project_config(path: &Path) -> Result<AnnicurationProjectConfig> {
         .wrap_err_with(|| format!("Failed to read project config {}", path.display()))?;
     serde_json::from_str(&text)
         .wrap_err_with(|| format!("Failed to parse project config {}", path.display()))
+}
+
+fn replay_config_events(config: &mut AnnicurationProjectConfig, events: &[ProjectEvent]) {
+    for event in events {
+        match event {
+            ProjectEvent::IndicationPresetAdded { indication, .. } => {
+                if !contains_indication(&config.indication_presets, indication) {
+                    config.indication_presets.push(indication.clone());
+                }
+            }
+            ProjectEvent::IndicationPresetRemoved { indication, .. } => {
+                config
+                    .indication_presets
+                    .retain(|existing| normalize_indication(existing) != normalize_indication(indication));
+            }
+            ProjectEvent::DecompressIndicationAdded { indication, .. } => {
+                if !contains_indication(&config.decompress_indications, indication) {
+                    config.decompress_indications.push(indication.clone());
+                }
+            }
+            ProjectEvent::DecompressIndicationRemoved { indication, .. } => {
+                config
+                    .decompress_indications
+                    .retain(|existing| normalize_indication(existing) != normalize_indication(indication));
+            }
+            ProjectEvent::ProjectCreated { .. }
+            | ProjectEvent::BackupOpened { .. }
+            | ProjectEvent::IndicationChanged { .. }
+            | ProjectEvent::EnsureDecompressed { .. }
+            | ProjectEvent::EnsureDecompressedFailed { .. } => {}
+        }
+    }
 }
 
 fn read_events(path: &Path) -> Result<Vec<ProjectEvent>> {
@@ -841,6 +907,15 @@ impl DecompressionQueueProjection {
         added
     }
 
+    pub fn replace_pending(
+        &mut self,
+        requests: impl IntoIterator<Item = EnsureDecompressedRequest>,
+    ) -> usize {
+        self.pending.clear();
+        self.queued_outputs.clear();
+        self.enqueue_missing(requests)
+    }
+
     pub fn dequeue_output(&mut self, output_path: &Path) -> Option<EnsureDecompressedRequest> {
         let index = self
             .pending
@@ -895,6 +970,50 @@ mod tests {
         assert_eq!(project.config().decompress_indications, ["keep"]);
         assert!(project.home().join(INDICATED_DIR).is_dir());
         assert!(project.home().join(PROJECT_EVENTS_FILE).is_file());
+    }
+
+    #[test]
+    fn reopening_project_rehydrates_decompression_requests_from_events() {
+        let dir = tempdir().expect("tempdir should work");
+        let backup_path = dir.path().join("source.bkpi");
+        let project_path = dir.path().join("project");
+        std::fs::create_dir(&project_path).expect("project dir should create");
+        std::fs::write(&backup_path, "bkpi").expect("backup placeholder should write");
+
+        let mut project =
+            AnnicurationProject::create(&project_path).expect("project create should work");
+        let virtual_path = VirtualPath::default()
+            .resolve("/photo.jpg")
+            .expect("path should parse");
+
+        project
+            .change_indication(
+                &virtual_path,
+                "keep",
+                IndicationPolarity::Applied,
+                &backup_path,
+            )
+            .expect("indication write should work");
+        assert_eq!(project.missing_decompression_requests(&BTreeSet::new()).len(), 1);
+
+        project
+            .remove_decompress_indication("keep")
+            .expect("remove should work");
+        let reopened = AnnicurationProject::open(&project_path).expect("reopen should work");
+        assert!(reopened.config().decompress_indications.is_empty());
+        assert!(reopened.missing_decompression_requests(&BTreeSet::new()).is_empty());
+
+        let mut reopened = reopened;
+        reopened
+            .add_decompress_indication("keep")
+            .expect("re-add should work");
+        let reopened_again =
+            AnnicurationProject::open(&project_path).expect("second reopen should work");
+        assert_eq!(reopened_again.config().decompress_indications, ["keep"]);
+        assert_eq!(
+            reopened_again.missing_decompression_requests(&BTreeSet::new()).len(),
+            1
+        );
     }
 
     #[test]

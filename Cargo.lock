@@ -3810,6 +3810,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-tracy",
+ "zune-jpeg",
 ]
 
 [[package]]

@@ -325,6 +325,12 @@ pub fn resolve_aux_chunk_ref(
         return Ok(ChunkRefResolution::Data(resolved));
     }
 
+    if let Some(resolved) = parse_standard_descriptor(&first_level)
+        .and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+    {
+        return Ok(ChunkRefResolution::Data(resolved));
+    }
+
     if let Some(resolved) = parse_direct_descriptor_run_layout(&first_level)
         .and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
     {
@@ -361,6 +367,12 @@ pub fn resolve_aux_chunk_ref(
     {
         if let Some(resolved) = parse_segmented_aux_direct_descriptor(&second_level)
             .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
+        {
+            return Ok(ChunkRefResolution::Data(resolved));
+        }
+
+        if let Some(resolved) = parse_standard_descriptor(&second_level)
+            .and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
         {
             return Ok(ChunkRefResolution::Data(resolved));
         }
@@ -1312,6 +1324,49 @@ mod tests {
         assert_eq!(resolved.bucket_segment_id, 0);
         assert_eq!(resolved.bucket_id, 3);
         assert_eq!(resolved.flags, 0x01);
+        assert_eq!(resolved.index_entry.chunk_size, 4);
+        assert_eq!(resolved.index_entry.original_size, 4);
+        assert_eq!(resolved.index_entry.bucket_offset, 0);
+    }
+
+    #[test]
+    fn resolves_aux_chunk_ref_from_standard_descriptor_layout() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let chunk_index_dir = temp_dir.path().join("chunk_index");
+        let bucket_data_dir = temp_dir.path().join("bucket_data");
+        let bucket_segment0_dir = bucket_data_dir.join("0");
+        std::fs::create_dir_all(&chunk_index_dir).expect("chunk_index dir should create");
+        std::fs::create_dir_all(&bucket_segment0_dir).expect("bucket data dir should create");
+
+        let raw_descriptor = [
+            0x00, 0x00, 0x00, 0x4B, 0x91, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        std::fs::write(chunk_index_dir.join("0.idx"), raw_descriptor)
+            .expect("chunk index shard should write");
+
+        let bucket_bytes = b"test";
+        std::fs::write(bucket_segment0_dir.join("75.bucket"), bucket_bytes)
+            .expect("bucket data should write");
+        let checksum = Md5::digest(bucket_bytes);
+
+        let mut index_entry = Vec::with_capacity(28);
+        index_entry.extend_from_slice(&4_u32.to_be_bytes());
+        index_entry.extend_from_slice(&0_u32.to_be_bytes());
+        index_entry.extend_from_slice(&4_u32.to_be_bytes());
+        index_entry.extend_from_slice(&checksum);
+        std::fs::write(bucket_segment0_dir.join("75.index"), index_entry)
+            .expect("bucket index should write");
+
+        let resolved = resolve_aux_chunk_ref(&chunk_index_dir, &bucket_data_dir, 0)
+            .expect("aux ref should resolve from standard layout");
+        let ChunkRefResolution::Data(resolved) = resolved else {
+            panic!("aux ref should produce data");
+        };
+        assert_eq!(resolved.bucket_segment_id, 0);
+        assert_eq!(resolved.bucket_id, 75);
+        assert_eq!(resolved.flags, 0x91);
         assert_eq!(resolved.index_entry.chunk_size, 4);
         assert_eq!(resolved.index_entry.original_size, 4);
         assert_eq!(resolved.index_entry.bucket_offset, 0);

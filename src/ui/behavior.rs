@@ -3,6 +3,7 @@ use crate::annicuration::EnsureDecompressedRequest;
 use crate::annicuration::EventProjection;
 use crate::annicuration::IndicationPolarity;
 use crate::annicuration::ProjectedIndication;
+use crate::annicuration::normalize_indication;
 use crate::hyper::BackupArchive;
 use crate::hyper::DirectoryEntry;
 use crate::hyper::EntryKind;
@@ -10,9 +11,9 @@ use crate::hyper::VirtualPath;
 use crate::ui::preview::PreviewCache;
 use crate::ui::preview::PreviewCacheStats;
 use crate::ui::preview::PreviewLoadResult;
-use crate::ui::preview::PreviewWorkspaceState;
 use crate::ui::state::BackupTreeState;
 use crate::ui::state::HyperBackupUiState;
+use crate::ui::state::PreviewWorkspaceState;
 use crate::ui::state::SelectedEntry;
 use crate::ui::state::SelectionRequest;
 use crate::ui::state::VisibleTreeEntry;
@@ -24,7 +25,8 @@ use std::path::PathBuf;
 pub enum HyperBackupUiPane {
     BackupTree,
     PreviewWorkspace,
-    OutputDestinations,
+    Indications,
+    IndicatedItems,
     ExtractionQueue,
     Inspector,
 }
@@ -34,7 +36,8 @@ impl HyperBackupUiPane {
         match self {
             Self::BackupTree => "Backup Tree",
             Self::PreviewWorkspace => "Preview Workspace",
-            Self::OutputDestinations => "Output Destinations",
+            Self::Indications => "Indications",
+            Self::IndicatedItems => "Indicated Items",
             Self::ExtractionQueue => "Extraction Queue",
             Self::Inspector => "Inspector",
         }
@@ -77,6 +80,10 @@ pub enum HyperBackupUiAction {
         indication: String,
         polarity: IndicationPolarity,
     },
+    ToggleDecompressIndication {
+        indication: String,
+        enabled: bool,
+    },
     SyncDecompressionQueue,
     SetDecompressionPaused(bool),
     SetDecompressionConcurrency(usize),
@@ -98,12 +105,6 @@ pub struct DecompressionJobSummarySnapshot {
     pub indication: String,
     pub output_path: PathBuf,
     pub status: String,
-}
-
-struct IndicationUiContext<'a> {
-    project_config: Option<&'a AnnicurationProjectConfig>,
-    projection: Option<&'a EventProjection>,
-    actions: &'a mut Vec<HyperBackupUiAction>,
 }
 
 impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
@@ -131,27 +132,38 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                     .most_recently_selected_entry()
                     .cloned();
                 let selected_entries = self.state.backup_tree().selected_entries();
-                let (preview_workspace, preview_cache) = self.state.preview_parts_mut();
-                let mut indication_context = IndicationUiContext {
-                    project_config: self.project_config,
-                    projection: self.projection,
-                    actions: self.actions,
-                };
+                let (preview_cache, preview_workspace) =
+                    self.state.preview_cache_and_workspace_mut();
                 draw_preview_workspace_pane(
                     ui,
                     self.archive,
                     latest_selection.as_ref(),
                     &selected_entries,
-                    preview_workspace,
                     preview_cache,
-                    &mut indication_context,
+                    preview_workspace,
                 );
             }
-            // ui[impl layout.includes-output-destinations-pane]
-            HyperBackupUiPane::OutputDestinations => draw_output_destinations_pane(ui),
+            HyperBackupUiPane::Indications => draw_indications_pane(
+                ui,
+                self.state.backup_tree().selected_entries().as_slice(),
+                self.project_config,
+                self.projection,
+                self.actions,
+            ),
+            HyperBackupUiPane::IndicatedItems => draw_indicated_items_pane(
+                ui,
+                self.archive,
+                self.state.backup_tree_mut(),
+                self.projection,
+            ),
             // ui[impl layout.includes-queue-pane]
             HyperBackupUiPane::ExtractionQueue => {
-                draw_extraction_queue_pane(ui, self.queue_snapshot, self.actions);
+                draw_extraction_queue_pane(
+                    ui,
+                    self.project_config,
+                    self.queue_snapshot,
+                    self.actions,
+                );
             }
             HyperBackupUiPane::Inspector => draw_inspector_pane(
                 ui,
@@ -179,12 +191,14 @@ pub fn create_default_tree() -> egui_tiles::Tree<HyperBackupUiPane> {
 
     let backup_tree = tiles.insert_pane(HyperBackupUiPane::BackupTree);
     let preview_workspace = tiles.insert_pane(HyperBackupUiPane::PreviewWorkspace);
-    let output_destinations = tiles.insert_pane(HyperBackupUiPane::OutputDestinations);
+    let indications = tiles.insert_pane(HyperBackupUiPane::Indications);
+    let indicated_items = tiles.insert_pane(HyperBackupUiPane::IndicatedItems);
     let extraction_queue = tiles.insert_pane(HyperBackupUiPane::ExtractionQueue);
     let inspector = tiles.insert_pane(HyperBackupUiPane::Inspector);
 
-    let preview_column = tiles.insert_vertical_tile(vec![preview_workspace, inspector]);
-    let right_column = tiles.insert_vertical_tile(vec![output_destinations, extraction_queue]);
+    let preview_column =
+        tiles.insert_vertical_tile(vec![preview_workspace, indications, inspector]);
+    let right_column = tiles.insert_vertical_tile(vec![indicated_items, extraction_queue]);
     let root = tiles.insert_horizontal_tile(vec![backup_tree, preview_column, right_column]);
 
     egui_tiles::Tree::new("teamy_hyper_backup_explorer_ui", root, tiles)
@@ -204,6 +218,7 @@ fn draw_backup_tree_pane(
 
     egui::ScrollArea::vertical()
         .id_salt("backup_tree_scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
             if let Some(error) = tree_state.load_error(&root) {
                 ui.colored_label(
@@ -225,14 +240,9 @@ fn draw_backup_tree_pane(
         });
 }
 
-fn draw_output_destinations_pane(ui: &mut egui::Ui) {
-    ui.label("Output destination management is the next slice.");
-    ui.separator();
-    ui.label("This pane will hold one or more validated Windows output paths.");
-}
-
 fn draw_extraction_queue_pane(
     ui: &mut egui::Ui,
+    project_config: Option<&AnnicurationProjectConfig>,
     queue_snapshot: Option<&DecompressionQueueSnapshot>,
     actions: &mut Vec<HyperBackupUiAction>,
 ) {
@@ -242,6 +252,34 @@ fn draw_extraction_queue_pane(
         ui.label("Open a project to enable decompression queue controls.");
         return;
     };
+    if let Some(project_config) = project_config {
+        ui.label("Synced indications");
+        ui.horizontal_wrapped(|ui| {
+            for indication in &project_config.indication_presets {
+                let enabled = project_config
+                    .decompress_indications
+                    .iter()
+                    .any(|configured| normalize_indication(configured) == normalize_indication(indication));
+                let mut button = egui::Button::new(indication);
+                if enabled {
+                    button = button
+                        .fill(ui.visuals().selection.bg_fill)
+                        .stroke(ui.visuals().selection.stroke);
+                }
+                if ui
+                    .add(button)
+                    .on_hover_text("Things tagged with this indication are going to be synced.")
+                    .clicked()
+                {
+                    actions.push(HyperBackupUiAction::ToggleDecompressIndication {
+                        indication: indication.clone(),
+                        enabled: !enabled,
+                    });
+                }
+            }
+        });
+        ui.separator();
+    }
     ui.horizontal(|ui| {
         if ui.button("Sync").clicked() {
             actions.push(HyperBackupUiAction::SyncDecompressionQueue);
@@ -315,23 +353,135 @@ fn draw_extraction_queue_pane(
         });
 }
 
+fn draw_indicated_items_pane(
+    ui: &mut egui::Ui,
+    archive: &BackupArchive,
+    tree_state: &mut BackupTreeState,
+    projection: Option<&EventProjection>,
+) {
+    ui.label("Indicated items");
+    ui.separator();
+    let Some(projection) = projection else {
+        ui.label("Open a project to browse indicated items.");
+        return;
+    };
+
+    let roots = build_indicated_item_roots(projection);
+    if roots.is_empty() {
+        ui.label("No positively indicated items yet.");
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("indicated_items_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (indication, node) in roots {
+                egui::CollapsingHeader::new(indication)
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        draw_indicated_item_node(ui, archive, tree_state, &node);
+                    });
+            }
+        });
+}
+
+#[derive(Debug, Default)]
+struct IndicatedItemNode {
+    files: Vec<VirtualPath>,
+    children: BTreeMap<String, IndicatedItemNode>,
+}
+
+fn build_indicated_item_roots(projection: &EventProjection) -> BTreeMap<String, IndicatedItemNode> {
+    let mut roots = BTreeMap::new();
+    for (virtual_path, indications) in projection.latest_indications() {
+        for projected in indications.values() {
+            if projected.polarity != IndicationPolarity::Applied {
+                continue;
+            }
+            let Ok(path) = VirtualPath::default().resolve(virtual_path) else {
+                continue;
+            };
+            let indication_key = normalize_indication(&projected.display_indication);
+            roots
+                .entry(indication_key)
+                .or_insert_with(|| IndicatedItemNode::default())
+                .insert_path(&path);
+        }
+    }
+
+    let mut display_roots = BTreeMap::new();
+    for indications in projection.latest_indications().values() {
+        for projected in indications.values() {
+            if projected.polarity != IndicationPolarity::Applied {
+                continue;
+            }
+            let key = normalize_indication(&projected.display_indication);
+            if let Some(node) = roots.remove(&key) {
+                display_roots.insert(projected.display_indication.clone(), node);
+            }
+        }
+    }
+    display_roots
+}
+
+impl IndicatedItemNode {
+    fn insert_path(&mut self, path: &VirtualPath) {
+        let rendered = path.render();
+        let mut cursor = self;
+        for component in rendered.trim_start_matches('/').split('/') {
+            if component.is_empty() {
+                continue;
+            }
+            cursor = cursor.children.entry(component.to_string()).or_default();
+        }
+        cursor.files.push(path.clone());
+    }
+}
+
+fn draw_indicated_item_node(
+    ui: &mut egui::Ui,
+    archive: &BackupArchive,
+    tree_state: &mut BackupTreeState,
+    node: &IndicatedItemNode,
+) {
+    for (name, child) in &node.children {
+        if child.children.is_empty() && child.files.len() == 1 {
+            let path = &child.files[0];
+            let selected = tree_state.is_selected(path);
+            if ui.selectable_label(selected, name).clicked()
+                && let Ok(entry) = archive.resolve_entry(path)
+            {
+                tree_state.select_only(path.clone(), entry);
+            }
+            continue;
+        }
+
+        egui::CollapsingHeader::new(name)
+            .default_open(false)
+            .show(ui, |ui| draw_indicated_item_node(ui, archive, tree_state, child));
+    }
+}
+
 fn draw_preview_workspace_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
     latest_selection: Option<&SelectedEntry>,
     selected_entries: &[SelectedEntry],
-    preview_workspace: &mut PreviewWorkspaceState,
     preview_cache: &mut PreviewCache,
-    indication_context: &mut IndicationUiContext<'_>,
+    preview_workspace: &mut PreviewWorkspaceState,
 ) {
     ui.label("Preview workspace");
     ui.separator();
 
+    ui.monospace(format!("selected items: {}", selected_entries.len()));
+    ui.add_space(6.0);
+
     // ui[impl preview.shows-most-recent-selection]
     ui.group(|ui| {
-        ui.set_min_height(220.0);
-        ui.label("Selection preview");
-        ui.label("This follows the most recently added selected item.");
+        ui.set_min_height(260.0);
+        ui.label("Focused preview");
+        ui.label("This follows the most recently selected item.");
         if let Some(selection) = latest_selection {
             ui.monospace(selection.path().render());
             ui.separator();
@@ -339,47 +489,45 @@ fn draw_preview_workspace_pane(
                 ui,
                 archive,
                 preview_cache,
+                preview_workspace,
                 selection.path(),
                 selection.entry(),
             );
         } else {
-            ui.label("Select an item in the backup tree to preview it here.");
+            ui.centered_and_justified(|ui| {
+                ui.label("Select a file in the backup tree to preview it here.");
+            });
         }
     });
 
-    ui.add_space(8.0);
-    draw_indication_controls(
-        ui,
-        selected_entries,
-        indication_context.project_config,
-        indication_context.projection,
-        indication_context.actions,
-    );
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label("Pinned previews");
-        let pin_button = ui.add_enabled(
-            latest_selection.is_some(),
-            egui::Button::new("Pin latest to next slot"),
-        );
-        if pin_button.clicked()
-            && let Some(selection) = latest_selection
-        {
-            preview_workspace.assign_next_available(selection.path());
-        }
-    });
-
-    egui::Grid::new("preview_workspace_grid")
-        .num_columns(2)
-        .spacing([8.0, 8.0])
-        .show(ui, |ui| {
-            for slot_index in 0..preview_workspace.slot_count() {
-                draw_preview_slot(ui, archive, preview_cache, preview_workspace, slot_index);
-                if slot_index % 2 == 1 {
-                    ui.end_row();
+    let selected_files = selected_entries
+        .iter()
+        .filter(|entry| entry.entry().kind == EntryKind::File)
+        .collect::<Vec<_>>();
+    if selected_files.len() > 1 {
+        ui.add_space(8.0);
+        ui.label("Selected files");
+        egui::ScrollArea::vertical()
+            .id_salt("preview_workspace_selected_files_scroll")
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for selected_entry in selected_files {
+                    ui.monospace(selected_entry.path().render());
                 }
-            }
-        });
+            });
+    }
+}
+
+fn draw_indications_pane(
+    ui: &mut egui::Ui,
+    selected_entries: &[SelectedEntry],
+    project_config: Option<&AnnicurationProjectConfig>,
+    projection: Option<&EventProjection>,
+    actions: &mut Vec<HyperBackupUiAction>,
+) {
+    ui.label("Indications");
+    ui.separator();
+    draw_indication_controls(ui, selected_entries, project_config, projection, actions);
 }
 
 fn draw_inspector_pane(
@@ -596,9 +744,54 @@ fn draw_tree_row(
             ui.add_space(22.0);
         }
 
-        let label = visible_entry.entry().render();
+        let label = tree_label(visible_entry.entry());
+        let size_fraction = tree_state.sibling_size_fraction(visible_entry.path(), visible_entry.entry());
         let selected = tree_state.is_selected(visible_entry.path());
-        let response = ui.selectable_label(selected, label);
+        let desired_size = egui::vec2(
+            ui.available_width(),
+            ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button)),
+        );
+        let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+
+        if ui.is_rect_visible(rect) {
+            if selected {
+                ui.painter()
+                    .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill.gamma_multiply(0.4));
+            } else if response.hovered() {
+                ui.painter().rect_filled(
+                    rect,
+                    2.0,
+                    ui.visuals().widgets.hovered.bg_fill.gamma_multiply(0.35),
+                );
+            }
+
+            if let Some(size_fraction) = size_fraction {
+                let fill_width = (rect.width() * size_fraction).clamp(1.0, rect.width());
+                let fill_rect = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.min.x + fill_width, rect.max.y),
+                );
+                let fill_color = if selected {
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.8)
+                } else {
+                    ui.visuals().widgets.active.weak_bg_fill.gamma_multiply(0.7)
+                };
+                ui.painter().rect_filled(fill_rect, 2.0, fill_color);
+            }
+
+            let text_color = if selected {
+                ui.visuals().selection.stroke.color
+            } else {
+                ui.visuals().text_color()
+            };
+            ui.painter().text(
+                egui::pos2(rect.min.x + 6.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::TextStyle::Button.resolve(ui.style()),
+                text_color,
+            );
+        }
 
         if response.clicked() {
             tree_state.apply_selection(
@@ -625,50 +818,10 @@ fn draw_tree_row(
     }
 }
 
-fn draw_preview_slot(
-    ui: &mut egui::Ui,
-    archive: &BackupArchive,
-    preview_cache: &mut PreviewCache,
-    preview_workspace: &mut PreviewWorkspaceState,
-    slot_index: usize,
-) {
-    let assigned_path = preview_workspace.slot_path(slot_index);
-    let mut clear_requested = false;
-    let frame = egui::Frame::group(ui.style());
-
-    frame.show(ui, |ui| {
-        ui.set_min_size(egui::vec2(280.0, 220.0));
-        ui.horizontal(|ui| {
-            ui.label(format!("Preview Slot {}", slot_index + 1));
-            if assigned_path.is_some() && ui.small_button("Clear").clicked() {
-                clear_requested = true;
-            }
-        });
-        ui.separator();
-
-        if let Some(path) = assigned_path.as_ref() {
-            match archive.resolve_entry(path) {
-                Ok(entry) => {
-                    ui.monospace(path.render());
-                    ui.separator();
-                    draw_preview_contents(ui, archive, preview_cache, path, &entry);
-                }
-                Err(error) => {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        format!("Failed to resolve {}: {error}", path.render()),
-                    );
-                }
-            }
-        } else {
-            ui.centered_and_justified(|ui| {
-                ui.label("Drop a file here to pin an additional preview.");
-            });
-        }
-    });
-
-    if clear_requested {
-        preview_workspace.clear_slot(slot_index);
+fn tree_label(entry: &DirectoryEntry) -> String {
+    match entry.kind {
+        EntryKind::Directory => format!("DIR  {}", entry.name),
+        EntryKind::File => format!("FILE {}", entry.name),
     }
 }
 
@@ -676,6 +829,7 @@ fn draw_preview_contents(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
     preview_cache: &mut PreviewCache,
+    preview_workspace: &mut PreviewWorkspaceState,
     path: &VirtualPath,
     entry: &DirectoryEntry,
 ) {
@@ -695,21 +849,104 @@ fn draw_preview_contents(
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         PreviewLoadResult::Image(preview_image) => {
+            preview_workspace.sync_to_path(path);
+
             let available_size = ui.available_size_before_wrap();
-            let desired_size = egui::vec2(available_size.x.max(120.0), available_size.y.max(120.0));
+            let desired_size = egui::vec2(
+                available_size.x.max(120.0),
+                (available_size.y - 48.0).max(120.0),
+            );
+            let (viewport_rect, response) =
+                ui.allocate_exact_size(desired_size, egui::Sense::drag());
+            let painter = ui.painter_at(viewport_rect);
             let texture_size = preview_image.texture.size_vec2();
-            let scale = (desired_size.x / texture_size.x)
-                .min(desired_size.y / texture_size.y)
+            let fit_scale = (viewport_rect.width() / texture_size.x)
+                .min(viewport_rect.height() / texture_size.y)
                 .min(1.0);
-            ui.centered_and_justified(|ui| {
-                ui.image((preview_image.texture.id(), texture_size * scale));
-            });
+
+            let base_size = texture_size * fit_scale;
+            let mut zoom_factor = preview_workspace.zoom_factor();
+            let mut pan = preview_workspace.pan();
+
+            if response.hovered() {
+                let scroll_delta = ui.ctx().input(|input| input.raw_scroll_delta.y);
+                if scroll_delta.abs() > f32::EPSILON {
+                    let pointer = response.hover_pos().unwrap_or(viewport_rect.center());
+                    let old_display_size = base_size * zoom_factor;
+                    let old_rect = egui::Rect::from_center_size(viewport_rect.center() + pan, old_display_size);
+                    let normalized = if old_rect.width() > 0.0 && old_rect.height() > 0.0 {
+                        egui::vec2(
+                            (pointer.x - old_rect.min.x) / old_rect.width(),
+                            (pointer.y - old_rect.min.y) / old_rect.height(),
+                        )
+                    } else {
+                        egui::vec2(0.5, 0.5)
+                    };
+
+                    let zoom_multiplier = (scroll_delta / 240.0).exp();
+                    let new_zoom_factor = (zoom_factor * zoom_multiplier).clamp(1.0, 24.0);
+                    let new_display_size = base_size * new_zoom_factor;
+                    let new_min = egui::pos2(
+                        pointer.x - (normalized.x * new_display_size.x),
+                        pointer.y - (normalized.y * new_display_size.y),
+                    );
+                    let new_center = egui::pos2(
+                        new_min.x + (new_display_size.x * 0.5),
+                        new_min.y + (new_display_size.y * 0.5),
+                    );
+                    zoom_factor = new_zoom_factor;
+                    pan = new_center - viewport_rect.center();
+                }
+            }
+
+            if response.dragged_by(egui::PointerButton::Primary) {
+                pan += response.drag_delta();
+            }
+
+            let display_size = base_size * zoom_factor;
+            pan = clamp_preview_pan(viewport_rect.size(), display_size, pan);
+            preview_workspace.set_view(zoom_factor, pan);
+
+            let image_rect = egui::Rect::from_center_size(viewport_rect.center() + pan, display_size);
+            painter.rect_filled(viewport_rect, 4.0, ui.visuals().extreme_bg_color);
+            painter.image(
+                preview_image.texture.id(),
+                image_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            painter.rect_stroke(
+                viewport_rect,
+                4.0,
+                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Middle,
+            );
+
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(if response.dragged_by(egui::PointerButton::Primary) {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            }
+
             ui.separator();
+            ui.monospace(format!("zoom: {:.0}%", zoom_factor * 100.0));
             ui.monospace(format!(
                 "{} x {} px",
                 preview_image.image_size[0], preview_image.image_size[1]
             ));
             ui.monospace(format!("cached bytes: {}", preview_image.byte_len));
+            ui.small("Scroll to zoom. Drag with left mouse to pan.");
         }
     }
+}
+
+fn clamp_preview_pan(viewport_size: egui::Vec2, image_size: egui::Vec2, pan: egui::Vec2) -> egui::Vec2 {
+    let overflow_x = ((image_size.x - viewport_size.x) * 0.5).max(0.0);
+    let overflow_y = ((image_size.y - viewport_size.y) * 0.5).max(0.0);
+    egui::vec2(
+        pan.x.clamp(-overflow_x, overflow_x),
+        pan.y.clamp(-overflow_y, overflow_y),
+    )
 }

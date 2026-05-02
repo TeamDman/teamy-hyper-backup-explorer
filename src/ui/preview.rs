@@ -2,80 +2,22 @@ use crate::hyper::BackupArchive;
 use crate::hyper::DirectoryEntry;
 use crate::hyper::EntryKind;
 use crate::hyper::VirtualPath;
+use crate::ui::cr2_preview::Cr2Orientation;
+use crate::ui::cr2_preview::extract_cr2_embedded_preview;
 use eframe::egui;
 use eyre::Context;
+use image::DynamicImage;
+use image::RgbaImage;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 const DEFAULT_MAX_PREVIEW_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_MAX_PREVIEW_FILE_BYTES: u64 = 64 * 1024 * 1024;
-const DEFAULT_PREVIEW_SLOT_COUNT: usize = 4;
-
-#[derive(Debug)]
-pub struct PreviewWorkspaceState {
-    pinned_slots: Vec<PreviewSlot>,
-}
-
-#[derive(Debug, Default)]
-struct PreviewSlot {
-    assigned_path: Option<String>,
-}
-
-impl Default for PreviewWorkspaceState {
-    fn default() -> Self {
-        Self {
-            pinned_slots: (0..DEFAULT_PREVIEW_SLOT_COUNT)
-                .map(|_| PreviewSlot::default())
-                .collect(),
-        }
-    }
-}
-
-impl PreviewWorkspaceState {
-    #[must_use]
-    pub fn slot_count(&self) -> usize {
-        self.pinned_slots.len()
-    }
-
-    #[must_use]
-    pub fn slot_path(&self, slot_index: usize) -> Option<VirtualPath> {
-        self.pinned_slots
-            .get(slot_index)
-            .and_then(|slot| slot.assigned_path.as_deref())
-            .and_then(path_from_rendered)
-    }
-
-    pub fn assign_next_available(&mut self, path: &VirtualPath) {
-        let key = path.render();
-        if self
-            .pinned_slots
-            .iter()
-            .any(|slot| slot.assigned_path.as_deref() == Some(key.as_str()))
-        {
-            return;
-        }
-
-        if let Some(slot) = self
-            .pinned_slots
-            .iter_mut()
-            .find(|slot| slot.assigned_path.is_none())
-        {
-            slot.assigned_path = Some(key);
-            return;
-        }
-
-        if let Some(slot) = self.pinned_slots.first_mut() {
-            slot.assigned_path = Some(key);
-        }
-    }
-
-    pub fn clear_slot(&mut self, slot_index: usize) {
-        if let Some(slot) = self.pinned_slots.get_mut(slot_index) {
-            slot.assigned_path = None;
-        }
-    }
-}
 
 pub struct PreviewCache {
     max_cache_bytes: usize,
@@ -196,6 +138,7 @@ impl PreviewCache {
         };
 
         let key = path.render();
+        let file_name = entry.name.clone();
         let max_texture_side = ctx.input(|input| input.max_texture_side);
         let preview_image = if let Some(entry) = self.entries.get_mut(&key) {
             if let Some(texture) = entry.texture.clone() {
@@ -205,8 +148,11 @@ impl PreviewCache {
                     byte_len: entry.byte_len,
                 }
             } else {
-                let (color_image, image_size) = match decode_image(bytes.as_ref(), max_texture_side)
-                {
+                let (color_image, image_size) = match decode_image(
+                    &file_name,
+                    bytes.as_ref(),
+                    max_texture_side,
+                ) {
                     Ok(decoded) => decoded,
                     Err(error) => return PreviewLoadResult::Error(error.to_string()),
                 };
@@ -289,26 +235,23 @@ impl PreviewCache {
     }
 }
 
-fn path_from_rendered(path: &str) -> Option<VirtualPath> {
-    VirtualPath::default().resolve(path).ok()
-}
-
 fn is_previewable_image_name(name: &str) -> bool {
     name.rsplit_once('.')
         .map(|(_, extension)| extension)
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "bmp" | "gif" | "jpeg" | "jpg" | "png" | "webp"
+                "bmp" | "cr2" | "gif" | "jpeg" | "jpg" | "png" | "webp"
             )
         })
 }
 
 fn decode_image(
+    file_name: &str,
     bytes: &[u8],
     max_texture_side: usize,
 ) -> eyre::Result<(egui::ColorImage, [usize; 2])> {
-    let decoded = image::load_from_memory(bytes).wrap_err("Failed to decode preview image")?;
+    let decoded = decode_dynamic_image(file_name, bytes)?;
     let rgba = decoded.to_rgba8();
     let image_size = [rgba.width() as usize, rgba.height() as usize];
     if image_size[0] > max_texture_side || image_size[1] > max_texture_side {
@@ -324,6 +267,64 @@ fn decode_image(
         egui::ColorImage::from_rgba_unmultiplied(image_size, rgba.as_raw()),
         image_size,
     ))
+}
+
+fn decode_dynamic_image(file_name: &str, bytes: &[u8]) -> eyre::Result<image::DynamicImage> {
+    if file_name
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("cr2"))
+    {
+        let preview = extract_cr2_embedded_preview(bytes)
+            .wrap_err("Failed to extract embedded CR2 preview")?;
+        let decoded = image::load_from_memory(preview.jpeg_bytes)
+            .wrap_err("Failed to decode embedded CR2 JPEG preview")?;
+        return Ok(apply_cr2_orientation(decoded, preview.orientation));
+    }
+
+    match image::load_from_memory(bytes) {
+        Ok(decoded) => Ok(decoded),
+        Err(primary_error)
+            if file_name
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| {
+                    extension.eq_ignore_ascii_case("jpg")
+                        || extension.eq_ignore_ascii_case("jpeg")
+                }) =>
+        {
+            decode_jpeg_with_zune(bytes).wrap_err_with(|| {
+                format!(
+                    "Failed to decode preview image with the primary JPEG decoder ({primary_error})"
+                )
+            })
+        }
+        Err(primary_error) => Err(primary_error).wrap_err("Failed to decode preview image"),
+    }
+}
+
+fn apply_cr2_orientation(
+    image: image::DynamicImage,
+    orientation: Cr2Orientation,
+) -> image::DynamicImage {
+    match orientation {
+        Cr2Orientation::Horizontal => image,
+        Cr2Orientation::Rotate90 => image.rotate90(),
+        Cr2Orientation::Rotate180 => image.rotate180(),
+        Cr2Orientation::Rotate270 => image.rotate270(),
+    }
+}
+
+fn decode_jpeg_with_zune(bytes: &[u8]) -> eyre::Result<DynamicImage> {
+    let options = DecoderOptions::new_cmd().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let decoded = decoder
+        .decode()
+        .map_err(|error| eyre::eyre!(error.to_string()))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| eyre::eyre!("JPEG fallback decoder returned no image info"))?;
+    let image = RgbaImage::from_raw(info.width as u32, info.height as u32, decoded)
+        .ok_or_else(|| eyre::eyre!("JPEG fallback decoder returned a malformed RGBA buffer"))?;
+    Ok(DynamicImage::ImageRgba8(image))
 }
 
 #[cfg(test)]

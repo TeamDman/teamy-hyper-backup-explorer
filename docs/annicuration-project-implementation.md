@@ -59,3 +59,4 @@ Implementation log:
 	- successful workers append `ensure_decompressed`; failed workers append `ensure_decompressed_failed`
 	- indication changes wake reconciliation immediately
 - `./check-all.ps1` passed after the decompression queue slice.
+- Removed dead `manifests/` and `logs/` project scaffolding so new projects now create only the directories the current implementation actually uses.

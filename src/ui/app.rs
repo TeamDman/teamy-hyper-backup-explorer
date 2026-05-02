@@ -93,6 +93,10 @@ impl HyperBackupUiApp {
                     self.open_backup_for_project(&mut project, &path);
                 }
                 self.project = Some(project);
+                self.configure_queue_from_project();
+                if self.archive.is_some() {
+                    self.reconcile_decompression_queue();
+                }
             }
             Err(error) => {
                 self.status_message = Some(format!("Failed to open project: {error}"));
@@ -118,6 +122,7 @@ impl HyperBackupUiApp {
                 self.queue = DecompressionQueueState::default();
                 self.tree = create_default_tree();
                 self.project = Some(project);
+                self.configure_queue_from_project();
             }
             Err(error) => {
                 self.status_message = Some(format!("Failed to create project: {error}"));
@@ -133,6 +138,10 @@ impl HyperBackupUiApp {
         };
         self.open_backup_for_project(&mut project, path);
         self.project = Some(project);
+        self.configure_queue_from_project();
+        if self.archive.is_some() {
+            self.reconcile_decompression_queue();
+        }
     }
 
     fn open_backup_for_project(&mut self, project: &mut AnnicurationProject, path: &Path) {
@@ -271,6 +280,28 @@ impl HyperBackupUiApp {
                         Some(format!("Recorded {polarity:?} indication {indication}"));
                     self.reconcile_decompression_queue();
                 }
+                HyperBackupUiAction::ToggleDecompressIndication {
+                    indication,
+                    enabled,
+                } => {
+                    let Some(project) = self.project.as_mut() else {
+                        return;
+                    };
+                    if let Err(error) = project.set_decompress_indication_enabled(&indication, enabled)
+                    {
+                        self.status_message = Some(format!(
+                            "Failed to update synced indication {indication}: {error}"
+                        ));
+                        return;
+                    }
+                    self.configure_queue_from_project();
+                    self.status_message = Some(if enabled {
+                        format!("{indication} will now sync into the project indicated directory")
+                    } else {
+                        format!("{indication} will no longer sync into the project indicated directory")
+                    });
+                    self.reconcile_decompression_queue();
+                }
                 HyperBackupUiAction::SyncDecompressionQueue => self.reconcile_decompression_queue(),
                 HyperBackupUiAction::SetDecompressionPaused(paused) => {
                     self.queue.paused = paused;
@@ -296,15 +327,21 @@ impl HyperBackupUiApp {
         }
     }
 
+    fn configure_queue_from_project(&mut self) {
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        self.queue.concurrency_limit = project.config().decompression_concurrency_limit.max(1);
+    }
+
     fn reconcile_decompression_queue(&mut self) {
         let Some(project) = self.project.as_ref() else {
             return;
         };
-        let mut known_outputs = self.queue.projection.queued_outputs().clone();
-        known_outputs.extend(self.queue.running.keys().cloned());
+        let known_outputs = self.queue.running.keys().cloned().collect();
         let requests = project.missing_decompression_requests(&known_outputs);
-        let added = self.queue.projection.enqueue_missing(requests);
-        self.status_message = Some(format!("Sync queued {added} decompression job(s)"));
+        let pending = self.queue.projection.replace_pending(requests);
+        self.status_message = Some(format!("Sync found {pending} decompression job(s)"));
     }
 
     fn spawn_decompression_jobs(&mut self) {

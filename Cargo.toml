@@ -34,6 +34,7 @@ rfd = "0.15"
 eframe = "0.33"
 egui_tiles = "0.14.1"
 image = { version = "0.25.9", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+zune-jpeg = "0.5.15"
 
 [target.'cfg(windows)'.dependencies]
 teamy-windows = "0.9.0"
