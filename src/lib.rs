@@ -9,6 +9,7 @@ pub mod paths;
 pub mod ui;
 
 use crate::cli::Cli;
+use std::ffi::OsString;
 
 /// Version string combining package version and git revision.
 const VERSION: &str = concat!(
@@ -48,7 +49,7 @@ pub fn main() -> eyre::Result<()> {
     let cli: Cli = figue::Driver::new(
         figue::builder::<Cli>()
             .expect("schema should be valid")
-            .cli(move |cli| cli.args_os(std::env::args_os().skip(1)).strict())
+            .cli(move |cli| cli.args_os(default_cli_args(std::env::args_os().skip(1))).strict())
             .help(move |help| {
                 help.version(VERSION)
                     .include_implementation_source_file(true)
@@ -68,4 +69,29 @@ pub fn main() -> eyre::Result<()> {
     // Invoke whatever command was requested
     cli.invoke()?;
     Ok(())
+}
+
+fn default_cli_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args = args.into_iter().collect::<Vec<_>>();
+    if args.is_empty() {
+        args.push(OsString::from("ui"));
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_cli_args;
+    use std::ffi::OsString;
+
+    #[test]
+    fn defaults_to_ui_when_no_args_are_provided() {
+        assert_eq!(default_cli_args(Vec::<OsString>::new()), vec![OsString::from("ui")]);
+    }
+
+    #[test]
+    fn preserves_existing_args_when_present() {
+        let args = vec![OsString::from("open"), OsString::from("backup.bkpi")];
+        assert_eq!(default_cli_args(args.clone()), args);
+    }
 }
