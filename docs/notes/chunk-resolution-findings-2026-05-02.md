@@ -518,6 +518,50 @@ Validated observation on the sampled manifest chain:
 - this relationship held across the sampled sequential chunk records rather than only on the first pair,
 - extractor logic still does not currently consume this field for transform decoding.
 
+### 17. Initial Ghidra pass on the official `HyperBackupExplorer.exe` confirms plain raw-LZ4 and zlib chunk decompressors
+
+The investigation then pivoted from blind transform probing to direct inspection of the vendor binary in Ghidra.
+
+Concrete anchors recovered from the binary:
+
+- `avai_file_chunk.db` is referenced by `FUN_0058a0d0`,
+- `synobkpinfo.db` is referenced by `FUN_005a0db0`,
+- `data_compress_type` is referenced by `FUN_005a5eb0`,
+- `file_chunk_adapter.cpp` and `chunk_index_adapter.cpp` both appear as source-path strings in dedicated function clusters, and
+- `compress.cpp` anchors `FUN_005b57a0` with explicit error strings for both LZ4 and zlib chunk decompression.
+
+Validated decompilation results:
+
+- `FUN_005c65a0` is a generic path-normalization/path-join helper, not a decoder,
+- `FUN_00532c80` is directory enumeration and filtering logic, not a chunk transform routine,
+- `FUN_005a5eb0` reads the `data_compress_type` key from backup metadata via a key/value lookup helper,
+- `FUN_005b57a0` dispatches chunk decompression by a small integer mode:
+	- modes below `3` use an internal helper and log `failed to decompress chunk with lz4`,
+	- modes `3` and `4` use `uncompress(...)` and log `failed to decompress chunk with zlib`,
+- `FUN_005e6380`, the helper called by the LZ4 branch, is a plain raw-LZ4 block decoder:
+	- it walks standard LZ4 token/literal/match structure,
+	- it does not parse LZ4 frame headers,
+	- it does not appear to use any external dictionary state,
+	- it returns decompressed length or an error pointer-style sentinel on malformed input.
+
+Negative findings from this pass:
+
+- no path was found from the sampled `file_chunk_adapter.cpp` or `chunk_index_adapter.cpp` entry points directly to `FUN_005b57a0`,
+- the only recovered xref into `FUN_005b57a0` is from `004eb741`, but that address is not currently inside a recovered function in the loaded Ghidra analysis state,
+- this means the exact extraction call chain feeding bytes into the decompressor is still unresolved.
+
+Additional binary capabilities confirmed but not yet connected to this non-encrypted sample:
+
+- the binary includes AES decryption routines (`FUN_005c06b0` and adjacent crypto helpers),
+- filename and private-key decrypt paths are also present,
+- however, none of that changes the live backup fact that `_Syno_TaskConfig` reports `enable_data_encrypt=false` on the test archive.
+
+Implication:
+
+- the vendor binary does not appear to hide a special algorithm inside its named LZ4 helper; its LZ4 path is ordinary raw-block LZ4,
+- zlib is also a first-class supported chunk transform family in the official binary,
+- the remaining unresolved work is now more sharply scoped to the pre-decompression extraction path: determining which mode value is chosen for the failing `flags=0x01`, `0x2A`, and `0x6A` families, and whether those bytes are passed directly to raw LZ4/zlib or through an additional pre-transform step before `FUN_005b57a0` is reached.
+
 Implication:
 
 - `next_logical_size` is not random padding,
@@ -599,3 +643,60 @@ The strongest updated conclusion is:
 3. Investigate whether the unknown trailing `u32` in `layout_d` participates in transform decoding rather than integrity checking.
 4. Treat `0x2A`, `0x6A`, and corrected `layout_e` `0x01` as three transform families on now-corrected bucket paths, and compare them before adding new decode attempts.
 5. Continue treating `second.scan` as untrusted until stronger structural checks exist.
+
+## Ghidra Handoff
+
+If a new conversation starts with a reduced tool set, the first Ghidra-side re-check should be:
+
+1. confirm the active program is `HyperBackupExplorer.exe`,
+2. confirm symbol/function tools are loaded, and
+3. re-check whether `batch_rename_function_components`, `create_label`, `batch_create_labels`, `can_rename_at_address`, `analyze_function_complete`, `analyze_call_graph`, and `analyze_dataflow` are callable.
+
+At the time of this note, the following rename-oriented tools were confirmed callable:
+
+- `batch_rename_function_components`,
+- `create_label`,
+- `batch_create_labels`,
+- `can_rename_at_address`.
+
+### Conservative Function Renames To Apply First
+
+These names are intentionally narrow and should be preferred over speculative names.
+
+- `FUN_005e6380` -> `decompress_raw_lz4_block`
+	- basis: decompilation shows a plain raw LZ4 token/literal/match decoder with no frame parsing and no visible external dictionary use.
+- `FUN_005b57a0` -> `decompress_chunk_by_mode`
+	- basis: dispatches between the raw-LZ4 helper and `uncompress(...)` zlib paths and logs both `failed to decompress chunk with lz4` and `failed to decompress chunk with zlib`.
+- `FUN_005c65a0` -> `join_normalized_backup_path`
+	- basis: generic path cleanup/join behavior; trims slashes, handles `.` and `./`, and combines parent path plus child component.
+- `FUN_005a5eb0` -> `read_data_compress_type`
+	- basis: constructs the literal key `data_compress_type` and performs a key/value lookup helper call.
+- `FUN_005a0db0` -> `build_synobkpinfo_db_path`
+	- basis: constructs the literal `synobkpinfo.db` path and passes it through the generic path-builder helper.
+- `FUN_0058a0d0` -> `build_avai_file_chunk_db_path`
+	- basis: constructs the literal `avai_file_chunk.db` path and passes it through the generic path-builder helper.
+- `FUN_00532c80` -> `enumerate_filtered_directory_entries`
+	- basis: opendir/readdir-style iteration, skip logic for `.` / `..`, and filtering of names beginning with `@` or `.` on one branch.
+
+### Label-Only Candidates For Now
+
+These should be labeled first rather than renamed globally, because their exact ownership or semantics are still incomplete.
+
+- `004eb741` -> label as `call_decompress_chunk_by_mode_site`
+	- basis: only currently recovered xref into `FUN_005b57a0`.
+- `FUN_0056efb0` -> label as `chunk_index_adapter_open_or_init`
+	- basis: version negotiation / initialization behavior is clear, but the public role is still broader than the validated evidence.
+- `FUN_0056eca0` -> label as `chunk_index_adapter_probe_version`
+	- basis: checks path existence and extracts version/fixed-length metadata.
+
+### Exact Resume Point For The Next RE Session
+
+The best next anchor is still the decompressor caller edge:
+
+- recover the owning function around xref `004eb741`,
+- determine what mode value is passed into `FUN_005b57a0`, and
+- determine whether the failing `flags=0x01`, `0x2A`, and `0x6A` bytes are fed directly into raw LZ4/zlib or first pass through an unmodeled pre-transform step.
+
+The most important already-verified constraint to carry forward is:
+
+- the official binary's named LZ4 helper is ordinary raw-block LZ4, so the unresolved behavior is now more likely in mode selection, call-chain routing, or a pre-decompression transform than in a custom LZ4 core algorithm.
