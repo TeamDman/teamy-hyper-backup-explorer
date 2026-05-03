@@ -259,9 +259,11 @@ fn transform_chunk_bytes<W: Write>(
     raw_chunk_bytes: &[u8],
     candidate_record: Option<&CandidateChunkRecord>,
 ) -> Result<Vec<u8>> {
-    if resolved.flags == 0 && resolved.index_entry.chunk_size == resolved.index_entry.original_size {
+    if !chunk_requires_transform(resolved) {
         return Ok(raw_chunk_bytes.to_vec());
     }
+
+    let transform_context = format_chunk_transform_context(resolved);
 
     let transformed = try_lz4_transform(
         raw_chunk_bytes,
@@ -271,21 +273,21 @@ fn transform_chunk_bytes<W: Write>(
     )
         .wrap_err_with(|| {
             format!(
-                "Unsupported transformed chunk in {}: chunk_size={} original_size={} flags=0x{:02X}; decrypt/decompress support for flagged chunks is not implemented yet",
+                "Unsupported transformed chunk in {}: chunk_size={} original_size={} {}; decrypt/decompress support for flagged chunks is not implemented yet",
                 copy_state.source.render(),
                 resolved.index_entry.chunk_size,
                 resolved.index_entry.original_size,
-                resolved.flags,
+                transform_context,
             )
         })?;
 
     if candidate_record.is_none() && !is_known_image_path(copy_state.source) {
         bail!(
-            "Unsupported transformed chunk in {}: chunk_size={} original_size={} flags=0x{:02X}; missing candidate metadata for non-image transformed chunk",
+            "Unsupported transformed chunk in {}: chunk_size={} original_size={} {}; missing candidate metadata for non-image transformed chunk",
             copy_state.source.render(),
             resolved.index_entry.chunk_size,
             resolved.index_entry.original_size,
-            resolved.flags,
+            transform_context,
         );
     }
 
@@ -294,15 +296,38 @@ fn transform_chunk_bytes<W: Write>(
         && !looks_like_image_header(copy_state.source, &transformed)
     {
         bail!(
-            "Unsupported transformed chunk in {}: chunk_size={} original_size={} flags=0x{:02X}; LZ4 transform did not yield a recognizable image header",
+            "Unsupported transformed chunk in {}: chunk_size={} original_size={} {}; LZ4 transform did not yield a recognizable image header",
             copy_state.source.render(),
             resolved.index_entry.chunk_size,
             resolved.index_entry.original_size,
-            resolved.flags,
+            transform_context,
         );
     }
 
     Ok(transformed)
+}
+
+fn format_chunk_transform_context(resolved: &ResolvedChunkRef) -> String {
+    let mut parts = vec![format!("flags=0x{:02X}", resolved.flags)];
+
+    if let Some(version_id) = resolved.version_id {
+        parts.push(format!("version_id={version_id}"));
+    }
+
+    if let Some(compression_type) = resolved.compression_type {
+        parts.push(format!("compression_type={compression_type}"));
+    }
+
+    parts.join(" ")
+}
+
+fn chunk_requires_transform(resolved: &ResolvedChunkRef) -> bool {
+    if let Some(compression_type) = resolved.compression_type {
+        return compression_type != 0;
+    }
+
+    !(resolved.flags == 0
+        && resolved.index_entry.chunk_size == resolved.index_entry.original_size)
 }
 
 fn try_lz4_transform(
@@ -587,6 +612,8 @@ mod tests {
             bucket_segment_id: 0,
             bucket_id: 24,
             flags: 0x6A,
+            version_id: None,
+            compression_type: None,
             index_entry: BucketIndexEntry {
                 chunk_size: 8,
                 bucket_offset: 0,
@@ -641,6 +668,8 @@ mod tests {
             bucket_segment_id: 0,
             bucket_id: 24,
             flags: 0x6A,
+            version_id: None,
+            compression_type: None,
             index_entry: BucketIndexEntry {
                 chunk_size: u32::try_from(raw_chunk.len()).expect("len fits u32"),
                 bucket_offset: 0,
@@ -691,6 +720,8 @@ mod tests {
             bucket_segment_id: 0,
             bucket_id: 24,
             flags: 0x01,
+            version_id: None,
+            compression_type: None,
             index_entry: BucketIndexEntry {
                 chunk_size: u32::try_from(raw_chunk.len()).expect("len fits u32"),
                 bucket_offset: 0,
@@ -743,6 +774,8 @@ mod tests {
             bucket_segment_id: 0,
             bucket_id: 24,
             flags: 0x6A,
+            version_id: None,
+            compression_type: None,
             index_entry: BucketIndexEntry {
                 chunk_size: u32::try_from(raw_chunk.len()).expect("len fits u32"),
                 bucket_offset: 0,
@@ -805,6 +838,8 @@ mod tests {
             bucket_segment_id: 0,
             bucket_id: 24,
             flags: 0x6A,
+            version_id: None,
+            compression_type: None,
             index_entry: BucketIndexEntry {
                 chunk_size: u32::try_from(raw_chunk.len()).expect("len fits u32"),
                 bucket_offset: 0,
@@ -867,6 +902,8 @@ mod tests {
             bucket_segment_id: 0,
             bucket_id: 24,
             flags: 0x2A,
+            version_id: None,
+            compression_type: None,
             index_entry: BucketIndexEntry {
                 chunk_size: u32::try_from(raw_chunk.len()).expect("len fits u32"),
                 bucket_offset: 0,
@@ -885,5 +922,56 @@ mod tests {
         )
         .expect("dependent lz4 block should decode with external dictionary");
         assert_eq!(transformed, expected);
+    }
+
+    #[test]
+    fn chunks_with_explicit_zero_compression_type_stay_raw_even_when_flags_are_set() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let bucket_data_dir = temp_dir.path().join("bucket_data");
+        let chunk_index_dir = temp_dir.path().join("chunk_index");
+        std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
+        std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+
+        let source = VirtualPath::default()
+            .resolve("/docs/example.bin")
+            .expect("path should resolve");
+        let raw_chunk = vec![1_u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut output = Vec::new();
+        let copy_state = CopyState {
+            chunk_index_dir: &chunk_index_dir,
+            bucket_data_dir: &bucket_data_dir,
+            source: &source,
+            initial_size: u64::try_from(raw_chunk.len()).expect("len fits u64"),
+            target_label: "memory buffer",
+            candidate_manifest: None,
+            next_candidate_record_index: 0,
+            lz4_dict: Vec::new(),
+            output: &mut output,
+        };
+        let resolved = ResolvedChunkRef {
+            bucket_segment_id: 0,
+            bucket_id: 24,
+            flags: 0x6A,
+            version_id: Some(7),
+            compression_type: Some(0),
+            index_entry: BucketIndexEntry {
+                chunk_size: u32::try_from(raw_chunk.len()).expect("len fits u32"),
+                bucket_offset: 0,
+                original_size: u32::try_from(raw_chunk.len()).expect("len fits u32"),
+                checksum: Md5::digest(&raw_chunk).into(),
+                trailer: None,
+            },
+        };
+
+        let transformed = transform_chunk_bytes(
+            &copy_state,
+            u64::try_from(raw_chunk.len()).expect("len fits u64"),
+            &resolved,
+            &raw_chunk,
+            None,
+        )
+        .expect("explicit cType=0 should bypass transform heuristics");
+
+        assert_eq!(transformed, raw_chunk);
     }
 }

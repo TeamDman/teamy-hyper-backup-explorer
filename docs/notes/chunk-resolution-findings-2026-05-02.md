@@ -700,3 +700,587 @@ The best next anchor is still the decompressor caller edge:
 The most important already-verified constraint to carry forward is:
 
 - the official binary's named LZ4 helper is ordinary raw-block LZ4, so the unresolved behavior is now more likely in mode selection, call-chain routing, or a pre-decompression transform than in a custom LZ4 core algorithm.
+
+### 19. The lone decompressor xref now lives inside a recovered chunk-chain worker
+
+The previously unresolved xref at `004eb741` was recoverable after explicitly creating the surrounding function in Ghidra.
+
+Validated result:
+
+- `004eb720` decompiles as a large worker that iterates a linked list of chunk-like nodes,
+- the recovered function now renders with the label `process_chunk_chain_with_optional_decompress`,
+- within that loop, the decompiler shows the call site `decompress_chunk_by_mode()` guarded by a per-node boolean check rather than a file-global branch, and
+- the same loop also appends raw node bytes into an output string, enforces a post-transform size check, and forwards completed output through the surrounding callback pipeline.
+
+The observed node fields are not fully typed yet, but the decompile now supports these conservative relationships:
+
+- `node[5]` behaves like a per-node `needs_decompress` flag,
+- `node[6]` behaves like an expected logical length used after the optional decompression step,
+- `node[7]` behaves like a per-node output/write boundary flag,
+- `node[2]` behaves like an in-stream chunk end offset used while appending raw bytes.
+
+Implication:
+
+- the official tool does not appear to choose LZ4 vs zlib once per whole file in this path,
+- transform handling is attached to individual chunk-chain nodes,
+- the remaining unknown is now narrower than before: which concrete arguments are passed into `decompress_chunk_by_mode` for the failing flagged-node families, and how those node fields map onto Hyper Backup metadata in our Rust model.
+
+### 20. Two nearby helpers narrowed the boundary further
+
+Additional recovered helpers from the same path:
+
+- `004ea2f0` now carries the label `local_restore_controller_start_loop`
+	- basis: it logs from `local_restore_controller.cpp`, calls a loop-start helper, and returns success only for a specific controller state shape.
+- `0051fc00` now carries the label `lookup_version_key_by_version`
+	- basis: it walks a version-key tree and logs `Version key of version[%d] not found` on failure.
+
+Implication:
+
+- `lookup_version_key_by_version` is adjacent to the chunk-processing loop but does not by itself explain the flagged-chunk transform semantics,
+- `local_restore_controller_start_loop` confirms that the recovered worker belongs to the local-restore/read path rather than unrelated metadata parsing,
+- the next reverse-engineering step should stay inside the recovered `process_chunk_chain_with_optional_decompress` worker and the functions that populate its node list.
+
+## Updated Ghidra Resume Point
+
+The best next anchor is no longer the unknown owner of `004eb741`; that part is now resolved.
+
+The highest-value next steps are:
+
+1. recover the effective call arguments at the `decompress_chunk_by_mode` site inside `process_chunk_chain_with_optional_decompress`,
+2. identify the producer and structure definition for the linked chunk-node list iterated by that worker, and
+3. map the recovered per-node fields to the Rust extractor's current notions of `flags`, `chunk_size`, and logical output size.
+
+The most important updated constraint to carry forward is:
+
+- the official tool's optional decompression decision in this path is attached to individual chunk-chain nodes, not just to a top-level file mode switch.
+
+### 21. The two chunk-fetch wrappers share a deeper restore-read core
+
+The next layer under the recovered chunk worker was also mapped.
+
+Validated observations:
+
+- `FUN_005855e0` is a `server_helper.cpp` wrapper that delegates restore reading to a lower helper and reports failure as `failed to restore reading failed`,
+- `FUN_00585700`, now labeled `server_helper_restore_read_with_vkey_materialization`, calls the same lower helper,
+- when its output list is empty, `FUN_00585700` walks version-key records, queries `vkey.db`, and materializes a linked list of small records containing three copied string/blob fields per version entry,
+- both wrappers converge through the thunk `server_helper_restore_read_thunk` at `00515330`,
+- `server_helper_restore_read_thunk` is only a one-hop wrapper into `FUN_005224a0`, and
+- `FUN_005224a0` is itself a thin adapter into `FUN_00522370` with two `-1` sentinel arguments injected.
+
+Additional validated decompilation on that shared core:
+
+- `FUN_00522370`, now labeled `virtual_file_restore_read_core`, clears the existing output list before each read attempt,
+- it short-circuits with a `RecoveryTool: all data are chunking` log when a controller flag at `param_1 + 0x47e` is set, and
+- on the ordinary path it delegates actual chunk-chain filling to `FUN_00521fb0`, now labeled `virtual_file_restore_fill_chunk_chain`.
+
+Implication:
+
+- the real shared restore-read core is no longer `FUN_005855e0` or `FUN_00585700`; it is now one step deeper at `FUN_00522370`,
+- the `vkey.db` path is present and structurally connected, but on this non-encrypted sample it still looks secondary to the flagged-chunk transform problem,
+- the best next binary target is now `FUN_00521fb0`, because that is the first recovered callee below the shared restore-read core and the most likely place where the chunk-chain nodes are allocated and populated.
+
+## Updated Ghidra Resume Point
+
+The highest-value next steps are now:
+
+1. decompile and map `virtual_file_restore_fill_chunk_chain` (`FUN_00521fb0`) as the likely chunk-node producer,
+2. determine how the produced node fields map to the per-node checks seen in `process_chunk_chain_with_optional_decompress`, and
+3. recover the effective call arguments at the `decompress_chunk_by_mode` site once the node structure is clearer.
+
+The most important updated constraint to carry forward is:
+
+- the optional per-node decompression step sits above a shared restore-read core used by both the plain read wrapper and the `vkey.db`-materializing wrapper.
+
+### 22. `virtual_file_restore_fill_chunk_chain` allocates the exact 0x20-byte nodes consumed by the chunk worker
+
+The next Ghidra pass recovered the common node constructor beneath `virtual_file_restore_read_core`.
+
+Validated observations:
+
+- `virtual_file_restore_fill_chunk_chain` allocates `0x20`-byte list nodes and hooks them into the list consumed by `process_chunk_chain_with_optional_decompress`,
+- each node carries a cumulative end offset at `+0x08`, which matches the worker's `node[2]` append boundary,
+- each node stores another integer at `+0x10` that now traces back to `bucket_index_adapter_get_version_id`,
+- each node stores another integer at `+0x14` that now traces back to `bucket_index_adapter_get_compression_type`,
+- each node stores an expected output length at `+0x18`, and
+- each node stores a byte flag at `+0x1C` coming directly from the pool-read helper.
+
+Corrected interpretation of the worker fields:
+
+- `node[5]` is best understood as per-node `cType`, not a generic boolean invented by the worker,
+- the worker's optional `decompress_chunk_by_mode` call is gated by `node[5] != 0`,
+- `node[6]` is best understood as the expected post-read/post-transform output length for that node,
+- `node[7]` is not a write-boundary marker; it is a direct-read/sparse-style flag propagated from the pool-read helper, and
+- the worker bypasses version-key lookup and optional decompression when `node[7] != 0`.
+
+Implication:
+
+- the vendor path now strongly suggests that our Rust extractor should model node-level `cType` separately from the coarse chunk flags we currently surface,
+- the decompressor gate is attached to bucket-index-derived `cType`, not merely to the top-level archive metadata,
+- and earlier note wording that treated `node[7]` like a generic output-boundary flag should be considered stale.
+
+### 23. The chunk-node constructor delegates to a pool bucket reader with sparse-check handling
+
+The same pass recovered the immediate pool-read side below the node constructor.
+
+Validated observations:
+
+- `virtual_file_restore_fill_chunk_chain` refills file-chunk records through `file_chunk_adapter_fill_buffer`,
+- for each emitted node it calls `pool_restore_read_bucket_chunk`,
+- `pool_restore_read_bucket_chunk` first resolves bucket location via `chunk_index_adapter_resolve_bucket_info`,
+- it then prepares the bucket-record view through `pool_restore_prepare_bucket_entry`,
+- `pool_restore_prepare_bucket_entry` obtains two bucket-index-derived integers through `bucket_index_adapter_get_version_id` and `bucket_index_adapter_get_compression_type`, and
+- `pool_restore_read_bucket_chunk` uses `matches_sparse_checksum_pattern` to detect a sparse special case and synthesize zero bytes instead of reading ordinary payload bytes from the bucket file.
+
+Additional validated behavior on this path:
+
+- the sparse case sets the node byte flag that later causes the chunk worker to skip version-key lookup and decompression,
+- non-sparse reads seek into the bucket file and read the requested byte span directly,
+- the node's expected output length comes from the bucket-entry parser layer rather than from the outer virtual-file worker.
+
+Parser contract now visible from the relabeled decompiles:
+
+- `pool_restore_prepare_bucket_entry` requires `bucket_index_adapter_read_record(..., out_tuple)` to succeed with `out_tuple[0]`, `out_tuple[1]`, and `out_tuple[2]` all not equal to `-1`,
+- after that tuple is available, the same helper separately calls `bucket_index_adapter_get_version_id` and `bucket_index_adapter_get_compression_type`,
+- this means the worker-visible node state is assembled from two sources:
+	- a required three-field tuple returned by the bucket-record parser, and
+	- explicit bucket-index metadata accessors for `versionID` and `cType`,
+- version-1 bucket records stay on the simple `getWriteLeng` / `getBucketOffset` path inside `FUN_00577120`, and
+- later bucket-record versions dispatch into `FUN_005771a2`, which appears to preserve the same required output tuple while layering in citation / checksum / candidate-id handling.
+
+Accessor-level clarification:
+
+- `bucket_index_adapter_get_version_id` falls through to `FUN_0060d6b0 -> FUN_0056a400`, which reads the value from file-index object state after record parsing,
+- `bucket_index_adapter_get_compression_type` falls through to `FUN_0060d650`, which can read a live byte pointer from the current parsed record state when available,
+- therefore `versionID` and especially `cType` are not justified as aliases for our coarse descriptor `flags`, and
+- the current Rust-side assumption that nonzero `resolved.flags` is the main transform signal is now directly contradicted by the recovered vendor control flow.
+
+Implication:
+
+- there are now two distinct node families in the official path even before unknown transforms are considered:
+	- direct/sparse nodes that bypass decompression, and
+	- nodes whose nonzero `cType` may trigger `decompress_chunk_by_mode`,
+- the highest-value unresolved parser surface is now the bucket-entry parser beneath `pool_restore_prepare_bucket_entry`, because that is where `version_id`, `cType`, and expected output length are assigned for each node.
+
+## Updated Ghidra Resume Point
+
+The highest-value next steps are now:
+
+1. decompile the bucket-entry parser below `pool_restore_prepare_bucket_entry` to pin down how `version_id`, `cType`, expected output length, bucket offset, and sparse checksum bytes are laid out,
+2. map those recovered node fields onto the Rust extractor's current `ResolvedChunk` and transform handling model, and
+3. only after that, trace the exact argument values entering `decompress_chunk_by_mode` for a failing nonzero-`cType` node family.
+
+The most important updated constraint to carry forward is:
+
+- the vendor binary's optional decompression decision in this path is keyed by per-node bucket-index `cType`, while a separate per-node byte flag marks sparse/direct-read nodes that bypass decompression entirely.
+
+### 24. The missing `cType` source now narrows to a file-index metadata sub-structure at `+0x8C`
+
+The next Ghidra pass followed the accessor side below `bucket_index_adapter_get_version_id` and `bucket_index_adapter_get_compression_type`.
+
+Validated observations:
+
+- `bucket_index_adapter_read_record` computes versioned bucket-record widths through `bucket_index_record_size_by_version`:
+	- version `1` reads `0x0C` bytes,
+	- version `2` reads `0x1C` bytes,
+	- versions `3` and `4` read `0x20` bytes,
+- `file_index_prepare_read_record` and `file_index_read_prepared_record_bytes` only establish a bounded read window and copy the current record bytes,
+- `file_index_prepare_read_window` validates divider magic for variable-length layouts but does not itself explain `cType`,
+- `FUN_00608b10` is an accessor-side open/probe helper that loads the file-index header, then returns header-derived values through `FUN_0056a240`, `FUN_0056a340`, and `FUN_0056a400`,
+- `FUN_0056a240`, `FUN_0056a340`, and `FUN_0056a400` are header getters, not the write site for the live per-record `cType` state,
+- the file-index constructor `FUN_0060c2c0` calls `FUN_00569c60` to zero a metadata block beginning at object offset `+0x8C`, and
+- the `bucket_index_adapter_get_compression_type` path reads from that same block when live record metadata is present:
+	- it checks a nonzero flag at `+0x8C`, and
+	- then dereferences a byte pointer at `+0xB0`.
+
+Additional structural clue from `FUN_0060a450`:
+
+- the same `+0x8C` metadata block is definitely live during file-index open/init,
+- a byte at `+0xA4` participates in a separate per-index flag decision there,
+- so the unresolved `cType` source is no longer a broad parser mystery; it is specifically hidden inside writes to this `+0x8C` metadata sub-structure.
+
+Implication:
+
+- `cType` is now strongly evidenced as object-state metadata derived after record parsing, not as a reinterpretation of our coarse chunk-descriptor `flags`,
+- the remaining reverse-engineering task for this slice is to locate the write site that populates the metadata sub-structure fields around `+0x8C`, `+0xA4`, and `+0xB0`, and
+- until that write site is recovered, we should treat Rust-side `compression_type` as a distinct field that is currently unknown on live samples rather than guessing from descriptor flags.
+
+### 25. Static-analysis limit reached for this slice without deeper object-state lifting
+
+The final nearby passes in this session did not expose the concrete writer for the `+0xB0` `cType` pointer.
+
+Validated negative findings:
+
+- the thin accessor functions are too small for useful backward dataflow in the current Ghidra state,
+- the nearby header/probe helpers only explain header-derived values and divider checks,
+- the write site for the live `cType` pointer is not surfaced by the current decompiler output in the immediate `bucket_index_adapter_read_record` / `file_index_prepare_read_record` neighborhood.
+
+Implication:
+
+- this reverse-engineering slice is now blocked on a deeper object-state lift rather than on another missed wrapper rename,
+- the next profitable binary step is likely to recover the larger file-index record-selection path that writes the metadata block, not to keep peeling more thin accessors.
+
+## Updated Ghidra Resume Point
+
+The highest-value next steps are now:
+
+1. identify the exact function that writes the file-index metadata sub-structure rooted at `+0x8C`, especially the live pointer consumed at `+0xB0`,
+2. confirm whether that `+0xB0` byte pointer is sourced directly from parsed bucket-record bytes or from an intermediate table/header lookup, and
+3. once that field is recovered, map it onto the Rust extractor so real samples can populate `ResolvedChunkRef.compression_type` instead of guessing from coarse flags.
+
+The most important updated constraint to carry forward is:
+
+- the remaining unknown is no longer whether the vendor path has a per-node `cType`; it does. The remaining unknown is only where the file-index machinery writes that `cType` into the live metadata block later exposed at object offset `+0xB0`.
+
+### 26. A newly recovered `FileSubIndexIO` vtable branch is real but does not own `cType`
+
+The next Ghidra pass pivoted through the larger `PTR_FUN_00865db0` vtable to see whether the missing metadata write lived in the sub-index IO layer.
+
+Validated observations:
+
+- `PTR_FUN_00865db0` is a real, larger IO-class vtable distinct from the simpler `PTR_FUN_00866070` full-index IO class,
+- several previously unrecovered vtable targets were explicitly created as functions and decompiled,
+- the recovered methods strongly cluster around `index_io.cpp` sub-index operations rather than outer file-index metadata parsing,
+- the following method roles are now conservative but well-supported:
+	- `file_subindex_read_range` at `00567ba0`,
+	- `file_subindex_write_range` at `00568750`,
+	- `file_subindex_contains_range` at `00564200`,
+	- `file_subindex_compute_available_span` at `00564730`,
+- adjacent slots also resolve to simple helper roles rather than hidden metadata parsing:
+	- `005641e0` is a deleting destructor for the larger sub-index IO object,
+	- `00562c00` is a one-byte validity check on the sub-index object,
+	- `00562c10` is a compact range-membership predicate using the sub-index mask fields,
+	- `00564c00` materializes a list of sub-index paths/entries for an offset span, and
+	- `00564aa0` flushes or syncs open sub-index file descriptors.
+
+Additional structural clue:
+
+- these methods expose a separate sub-index-object state block around offsets like `+0x68`, `+0x6c`, `+0x70`, `+0x74`, `+0x88`, `+0x8c`, `+0xd0`, `+0xd4`, `+0xe0`, `+0xe4`, and `+0xe8`,
+- but that state belongs to the `FileSubIndexIO` object, not to the outer file-index metadata block previously narrowed to `+0x8C` / `+0xA4` / `+0xB0` on the separate file-index object.
+
+Implication:
+
+- this newly recovered vtable branch is worth keeping because it maps how sub-index-backed IO works in the vendor binary,
+- but it does not currently explain the live `compression_type` accessor path,
+- so the `cType` blocker remains on the outer file-index object rather than in `FileSubIndexIO` methods.
+
+## Updated Ghidra Resume Point
+
+The highest-value next steps are now:
+
+1. stay off the `FileSubIndexIO` vtable branch unless a later call path proves the outer file-index object forwards metadata population into it,
+2. return to the outer file-index object and locate the exact writer for the metadata block rooted at `+0x8C`, and
+3. specifically identify who stores the live pointer later dereferenced by `bucket_index_adapter_get_compression_type` at `+0xB0`.
+
+The most important updated constraint to carry forward is:
+
+- the recovered `FileSubIndexIO` methods are real and now mapped, but they appear to be an adjacent IO substrate, not the owner of the outer file-index metadata block that carries live `cType` state.
+
+### 27. `pool_restore_prepare_bucket_entry` leaves no hidden gap between bucket-record read and the accessors
+
+The next pass stepped back up from the lower file-index helpers to the concrete vendor caller that consumes both `versionID` and `cType`.
+
+Validated observations:
+
+- `pool_restore_prepare_bucket_entry` performs the following sequence with no extra bucket-index state mutation in between:
+	- initialize bucket read state,
+	- call `bucket_index_adapter_read_record`,
+	- immediately call `bucket_index_adapter_get_version_id`, and
+	- immediately call `bucket_index_adapter_get_compression_type`,
+- therefore the live metadata later exposed by `bucket_index_adapter_get_compression_type -> FUN_0060d650` must already be populated as a side effect of `bucket_index_adapter_read_record`,
+- the accessor side remains simple:
+	- `bucket_index_adapter_get_version_id -> FUN_0060d6b0 -> file_index_get_version_id`,
+	- `bucket_index_adapter_get_compression_type -> FUN_0060d650`, which still checks `+0x8C` and dereferences a byte pointer at `+0xB0` when live metadata exists,
+- the nearby generic file-index helpers were rechecked and again do not show the concrete write site:
+	- `file_index_open_probe_and_read_header` resets and probes header state,
+	- `FUN_0060a450` performs open/init/header validation,
+	- `file_index_prepare_read_window`, `FUN_00607bd0`, `file_index_read_prepared_record_bytes`, and `FUN_0060bb30` only prepare ranges, validate dividers, and copy bytes.
+
+Additional bucket-record parser clarification:
+
+- `bucket_index_adapter_read_record` still follows the same high-level shape:
+	- prepare/read the raw bucket-record bytes,
+	- then dispatch to `FUN_00577120`,
+- version `1` records still only expose the small legacy output tuple,
+- versions `2+` all funnel through `FUN_005771a2`, and
+- the current decompiler output for `FUN_005771a2` still does not clearly surface the hidden write into the file-index metadata block.
+
+Implication:
+
+- the missing `cType` write has been narrowed further than before: it is no longer plausibly in `pool_restore_prepare_bucket_entry`, the accessor wrappers, open/header setup, or the generic byte-copy path,
+- it must occur during the `bucket_index_adapter_read_record` side effects, but the exact store site remains obscured in the current static decompiler output.
+
+### 31. `versionID` and `compression_type` are not symmetric vendor accessors
+
+The next Ghidra pass rechecked the exact getter chain behind `bucket_index_adapter_get_version_id` instead of assuming it mirrored the live `cType` path.
+
+Validated observations:
+
+- `bucket_index_adapter_get_version_id -> file_index_get_header_version_id -> file_index_get_version_id`,
+- `file_index_get_version_id` does not read the `+0x8C` / `+0xB0` live metadata block,
+- instead, `file_index_get_version_id` checks that the header is loaded and then returns `ntohl(**(u_long **)(this + 0x2c))`,
+- the sibling helpers `file_index_get_version_pair` and `file_index_get_fixed_record_length` are likewise header-derived getters over fields like `+0x14`, `+0x18`, and `+0x1c`,
+- by contrast, `bucket_index_adapter_get_compression_type -> file_index_get_current_record_compression_type` still uses the live current-record metadata path:
+	- check a nonzero flag at `+0x8C`,
+	- then dereference a byte pointer at `+0xB0`.
+
+Implication:
+
+- the earlier assumption that `versionID` and `cType` were parallel live per-record fields was too strong,
+- the vendor split is now clearer:
+	- `versionID` appears to be header-derived file-index state,
+	- `compression_type` remains the genuinely live current-record field hidden behind the unresolved metadata-population path,
+- this makes the remaining blocker narrower than before: the unknown write site is specifically about `cType`-carrying live metadata, not a shared `versionID`/`cType` record blob.
+
+### 32. `file_index_prepare_read_window` strengthens the exclusion case on the file-index side
+
+One more pass on the file-index read path was useful because it removed the last plausible file-index-side setup step from the `cType` shortlist.
+
+Validated observations:
+
+- `file_index_prepare_read_record` is only a wrapper over `file_index_prepare_read_window(..., prepare_len = 1, ...)`,
+- `file_index_prepare_read_window` resets the prepared-read cursor fields at `+0x48`, `+0x4c`, `+0x50`, and `+0x54`, computes the target record/window length into `+0x40` / `+0x44`, validates bounds, and then stores the prepared offset back into `+0x48` / `+0x4c`,
+- no visible part of that function touches the live current-record fields later consumed by `file_index_get_current_record_compression_type` at `+0x8C` and `+0xB0`,
+- `file_index_read_prepared_record_bytes` likewise only performs buffered reads using the prepared cursor state and updates unread-size bookkeeping.
+
+Implication:
+
+- the file-index side now looks even more like pure cursor/window management on this path,
+- the remaining unresolved `cType` population still points back to the versioned post-read parsing path, especially `FUN_00577120` and its `FUN_005771a2` branch for record versions `2+`.
+
+### 33. Ghidra completeness points at unresolved v2+ record structure, not just generic decompiler noise
+
+Running Ghidra's completeness analysis on `FUN_00577120` and `FUN_005771a2` did not recover the missing `cType` write directly, but it did sharpen why the v2+ branch is still opaque.
+
+Validated observations:
+
+- `FUN_00577120` still carries several phantom stack/register arguments, which matches the already-observed wrapper/thunk-like dispatch behavior,
+- more importantly, `FUN_005771a2` is flagged with unresolved struct accesses at raw offsets `+0x39` and `+0x40`,
+- those are the same offsets already visible in the decompiled branch:
+	- `*(char *)(unaff_ESI + 0x39) == 0`
+	- `*(char *)(unaff_ESI + 0x40) != 0`
+- the completeness report therefore supports a narrower interpretation of the current blocker:
+	- the problem is not only that `FUN_005771a2` is large,
+	- it is also that a key record object in the v2+ path still lacks a recovered struct type, so field-level meaning is being hidden behind raw offsets.
+
+Implication:
+
+- the next productive Ghidra step is no longer another broad search,
+- it is to recover or impose the relevant v2+ parsed-record structure around the object read through those `+0x39` / `+0x40` offsets, because that is the likeliest way to surface where the live `compression_type` pointer/flag state is sourced or gated.
+
+### 34. The nearby config gate is only `enable_data_encrypt`, not a hidden transform path
+
+One more pass on the chunk worker's nearby helpers removed another tempting false lead.
+
+Validated observations:
+
+- `FUN_005a5970` was relabeled to `is_data_encryption_enabled_in_config`,
+- it reads the config string anchored by `enable_data_encrypt`,
+- it does not inspect bucket bytes, chunk nodes, or compression metadata,
+- in `process_chunk_chain_with_optional_decompress`, this helper only gates the branch that performs version-key lookup / `vkey`-related work.
+
+Implication:
+
+- on this sample, the nearby helper is not a hidden per-chunk transform routine,
+- the already noted `enable_data_encrypt=false` state remains consistent with the live code path,
+- so the unresolved `0x2A` / `0x6A` behavior still points back to node-level `cType` and pre-existing bucket-parser state rather than an unmodeled encryption toggle.
+
+### 35. Extending the live `0x2A` bucket window does not rescue plain LZ4 decoding
+
+The new debug probe tested one concrete remaining hypothesis on the failing burst JPG:
+
+- perhaps the vendor was effectively decoding the first transformed chunk with a small suffix beyond the nominal bucket span, and our current raw read length was simply too short.
+
+Validated live result on `/mariabackups/historian/Phillips/Items/00/00000PORTRAIT_00000_BURST20190427213248464(rev 0).jpg`:
+
+- the first chunk still resolves as:
+	- `bucket=1/20 bucket_off=0x1DB7FEF chunk_size=7180 original_size=7180 flags=0x2A`,
+- reading `chunk_size + 16`, `chunk_size + 32`, and `chunk_size + 64` bytes from the same bucket file and rerunning the existing raw-LZ4 probes against the candidate manifest's first logical size (`7811`) produced no MD5 match,
+- the extra `+16` bytes immediately after the nominal span are just the next chunk's head bytes, which also argues against a simple hidden-suffix framing interpretation.
+
+Implication:
+
+- the live `0x2A` failure is not explained by a trivial "append a few more bytes and plain LZ4 succeeds" hypothesis,
+- the current Rust extractor is still missing vendor-side semantics, not merely a bucket-span off-by-some-bytes issue,
+- this further concentrates the remaining RE target on the hidden `cType` / v2+ record parsing path rather than on the outer bucket file read length.
+
+### 28. Cleaned live probes confirm `layout_e` and `layout_d` structure without the old remap-noise flood
+
+The example probe was rerun after gating the heavy remap scans behind an explicit compare-file path. That made the structure-oriented output usable again.
+
+Validated live `layout_e` / `flags=0x01` result on `/photo/2021-pics-from-marias-samsung-S21-phone/20210802_185133.jpg`:
+
+- the corrected `layout_e` path still resolves through segment `21`, bucket `11`,
+- the first three resolved chunks remained:
+	- `flags=0x01`,
+	- equal-sized opaque stored bytes,
+	- `extra_u32=NONE`, which is consistent with `layout_e` not using the `layout_d` trailing field,
+- representative first chunk from the cleaned rerun:
+	- `resolved_by=second.layout_e bucket=21/11 bucket_off=0x28F835E chunk_size=7471 original_size=7471 flags=0x01`,
+- the Rust-side resolver still emitted no live `version_id` or `compression_type`, which matches the current metadata-population blocker.
+
+Validated live `layout_d` / `flags=0x6A` result on `/mariabackups/historian/Phillips/Items/00/anslasvegaspics_004(rev 0).jpg`:
+
+- the cleaned rerun reproduced the already documented corrected `layout_d` structure with no extra ambiguity,
+- representative first chunk again resolved as:
+	- `resolved_by=second.layout_d bucket=1/24 bucket_off=0x3049829 chunk_size=8786 original_size=8786 flags=0x6A`,
+- the example again exposed the expected 32-byte bucket-index record:
+	- `index_record32=00-00-22-52-03-04-98-29-00-00-22-52-7E-92-93-74-82-BD-77-A9-35-83-26-72-99-F5-DF-EF-1C-8C-F1-E6`,
+- and again confirmed the stored-byte integrity relationship:
+	- `raw_md5=7E-92-93-74-82-BD-77-A9-35-83-26-72-99-F5-DF-EF`,
+	- `stored_md5=7E-92-93-74-82-BD-77-A9-35-83-26-72-99-F5-DF-EF`,
+	- `raw_md5_matches_stored=true`,
+- the same rerun continued to surface the nontrivial trailing field and next-record prefix:
+	- `extra_u32=0x1C8CF1E6`,
+	- `next_record_head=00-00-20-80-03-04-BA-7B-00-00-20-80`.
+
+Implication:
+
+- the cleaned example output is now practical again for targeted transformed-family probing,
+- `layout_e` and `layout_d` remain structurally consistent with the earlier note,
+- but even on the cleaned transformed samples the Rust side still does not expose live `compression_type`, reinforcing that the unresolved step is metadata population rather than bucket-path resolution.
+
+### 29. Cleaned `0x2A` probing matches the earlier `layout_d` interpretation exactly
+
+The cleaned example was also rerun against the known `0x2A` sample `/mariabackups/historian/Phillips/Items/00/00000PORTRAIT_00000_BURST20190427213248464(rev 0).jpg`.
+
+Validated observations:
+
+- the first corrected chunk again resolves through `second.layout_d` with the expected nonzero segment:
+	- `resolved_by=second.layout_d bucket=1/20 bucket_off=0x1DB7FEF chunk_size=7180 original_size=7180 flags=0x2A`,
+- the cleaned rerun again exposed the expected 32-byte bucket-index record:
+	- `index_record32=00-00-1C-0C-01-DB-7F-EF-00-00-1C-0C-C6-81-A4-B4-A0-27-A9-76-8F-18-A3-CA-2D-17-8F-F6-51-24-B9-1D`,
+- the stored-byte MD5 relationship still holds on the cleaned output:
+	- `raw_md5=C6-81-A4-B4-A0-27-A9-76-8F-18-A3-CA-2D-17-8F-F6`,
+	- `stored_md5=C6-81-A4-B4-A0-27-A9-76-8F-18-A3-CA-2D-17-8F-F6`,
+	- `raw_md5_matches_stored=true`,
+- the trailing `u32` and next-record prefix also remain stable:
+	- `extra_u32=0x5124B91D`,
+	- `next_record_head=00-00-1C-E2-01-DB-9B-FB-00-00-1C-E2`.
+
+Implication:
+
+- the cleaned `0x2A` rerun agrees with the earlier note and with the existing parser interpretation,
+- `0x2A` and `0x6A` still behave like sibling `layout_d` transformed families over the same 32-byte bucket-record structure.
+
+### 30. The real `0x6A` `layout_d` bytes now have direct parser regression coverage
+
+Code-side follow-up added focused tests for the live `0x6A` sample shape in `src/hyper/index.rs`.
+
+Validated additions:
+
+- a new parser test uses the real live second-level bytes:
+	- `00 00 00 01 5A 37 B6 1C 00 00 00 18 6A 00 03 01 E0 00 ...`,
+- a new resolution test mirrors the earlier `0x2A` nonzero-segment regression but for bucket `24`, `flags=0x6A`, bucket-index offset `0x301E0`, and trailer `0x1C8CF1E6`,
+- both focused tests passed locally.
+
+Implication:
+
+- the parser now has live-shape executable coverage for:
+	- corrected `layout_e` with nonzero segment `21`,
+	- corrected `layout_d` with live `0x2A`, and
+	- corrected `layout_d` with live `0x6A`,
+- so the remaining `compression_type` blocker is increasingly isolated to the vendor metadata-population path rather than descriptor parsing drift on the Rust side.
+
+### 31. The trailing `layout_d` `u32` is a CRC32 over the first `0x1c` bytes of the 32-byte record
+
+Static RE of the helper family hidden under `FUN_00577120` resolved the remaining ambiguity around the `layout_d` trailer.
+
+Validated vendor-side structure:
+
+- wrapper helpers at `00574c00`, `00574c30`, and `00574c60` read BE `u32` values from fixed offsets `0`, `4`, and `8`,
+- `00574c90` copies the 16-byte field starting at offset `0x0c`,
+- `FUN_00575080` validates a `0x20` record by calling `FUN_00571ea0` with length `0x1c` and callback `FUN_00572220`,
+- `FUN_00572220` computes a checksum over the first `0x1c` bytes, and
+- `FUN_005bcfb0` is a table-driven CRC32-style helper.
+
+The practical result is that the trailing `u32` on `layout_d` is not a transform selector and not bucket-payload metadata. It is record-integrity metadata for the preceding 28 bytes of the index entry itself.
+
+Code-side follow-up in `src/hyper/index.rs` now makes that executable:
+
+- `read_bucket_index_entry_with_layout()` validates `LayoutD32` entries by recomputing the trailer CRC32 over `bytes[..28]`,
+- malformed `layout_d` records now fail candidate resolution instead of being accepted as structurally valid, and
+- focused tests now prove the real live `0x2A` and `0x6A` record trailers match the CRC32 of their first `28` bytes.
+
+Focused validation run:
+
+```text
+cargo test layout_d_live
+4 passed; 0 failed
+```
+
+Implication:
+
+- the `layout_d` record model is now sharper on the Rust side,
+- the old hypothesis that the trailer might encode transform-family behavior should be retired, and
+- the preview blocker remains the unresolved live `cType` / v2+ parser semantics rather than the `layout_d` trailer field.
+
+### 32. `bucket_index_adapter_read_record` still separates the explicit output tuple from the live `compression_type` state
+
+One more caller-side pass tightened the control-flow boundary around the unresolved `cType` write.
+
+Validated control flow:
+
+- `pool_restore_prepare_bucket_entry` calls `bucket_index_adapter_read_record`,
+- `bucket_index_adapter_read_record` computes the versioned record width, prepares the read window, reads the raw record bytes into a stack buffer, and then calls `FUN_00577120`,
+- for version `1`, `FUN_00577120` only fills the explicit output tuple with the write length, bucket offset, and original size through the `param_6` out-parameter,
+- for versions `2+`, `FUN_00577120` is just a dispatcher into `FUN_005771a2`, and
+- after the call returns, `bucket_index_adapter_read_record` still only checks that the first three output tuple entries are not `-1` before reporting success.
+
+Implication:
+
+- the explicit tuple coming back from `bucket_index_adapter_read_record` is not where the vendor stores live per-node `cType`,
+- the missing `compression_type` must still be materialized as a side effect on the adapter / file-index object state later read by `file_index_get_current_record_compression_type(param_1 + 0x8c/+0xb0)`, and
+- this keeps the highest-value RE target unchanged: recover the v2+ parser-side write or pointer population behind `FUN_005771a2` rather than adding more Rust-side guesses from coarse chunk flags.
+
+### 33. The `+0x8c` / `+0xb0` pair sits inside a larger resettable and copyable structure
+
+A targeted disassembly search for `file_index_get_current_record_compression_type`'s field offsets exposed nearby structure helpers rather than the final write site itself.
+
+Validated observations:
+
+- `llvm-objdump` search for `[reg + 0x8c]` / `[reg + 0xb0]` found many binary-wide hits, but one coherent cluster sits around `0x58ca70` through `0x58d000`,
+- `FUN_0058ca70` zero-initializes a contiguous structure whose fields run at least through offset `0x12c`, with visible resets at offsets `0x8c`, `0xb0`, and neighboring fields,
+- a neighboring copy-style helper at `0x58d000` performs a flat field-by-field copy across the same structure, including offsets `0x8c` and `0xb0`, and
+- that means the live `compression_type` path is not just touching two ad hoc scalars; it is part of a larger record/metadata object with dedicated lifecycle helpers.
+
+Implication:
+
+- the current-record metadata is now more plausibly a concrete struct than an arbitrary pair of object fields,
+- the remaining job is to connect `FUN_005771a2` or an adjacent post-read path to one of these structure-management helpers or direct stores into this object, and
+- future static searches should prefer clusters that touch both offsets in the same function family over isolated `+0x8c` or `+0xb0` constructor noise elsewhere in the binary.
+
+### 34. The deeper file-index prepare/read helpers still do not surface the live `compression_type` write
+
+One more raw-disassembly pass followed the `bucket_index_adapter_read_record` call chain below the already-checked wrappers.
+
+Validated observations:
+
+- `0x577120` / `FUN_00577120` still only writes the explicit output tuple and string/flag side data; its raw disassembly shows no `+0x8c` or `+0xb0` access,
+- the wrapper helpers at `0x60be70` and `0x60bb30` also show no direct writes to the current-record metadata fields,
+- the lower helper at `0x609c90` mutates range/read-window state such as `+0x40`, `+0x44`, `+0x48`, and `+0x4c`, but again does not touch `+0x8c` or `+0xb0`, and
+- a seemingly strong paired-store hit at `0x4de79b` / `0x4de81f` turned out to belong to a restore-controller structure copy path, not the file-index adapter path.
+
+Implication:
+
+- the remaining live `cType` write is now pushed below or beside the currently visible `bucket_index_adapter_read_record -> file_index_prepare_read_record -> file_index_read_prepared_record_bytes -> parse_record_by_version` chain,
+- static RE has ruled out another nearby layer of obvious candidates rather than exposing the actual writer, and
+- the next high-value step is a real debugger pass on `file_index_get_current_record_compression_type` / `bucket_index_adapter_get_compression_type` so the object state can be observed at runtime when the failing `0x2A` sample is processed.
+
+### 35. `x32dbg` plus `x64dbg-mcp` is now the confirmed live-debug path; Ghidra stays static-only
+
+The tooling boundary for the next reverse-engineering slice is now settled by direct validation rather than planning assumptions.
+
+Validated observations:
+
+- the local `x64dbgmcp` project built successfully as a 32-bit `MCPx64dbg.dp32` plugin,
+- that plugin was copied into the active `x32dbg` snapshot at `G:\Programming\debugger\snapshot_2026-04-20_19-04\release\x32\plugins\MCPx64dbg.dp32`,
+- the VS Code MCP configuration now exposes `x64dbg-mcp` by running `G:\Programming\debugger\x64dbgmcp\src\x64dbg.py serve`,
+- the `x64dbg-mcp` tools successfully launched and attached `HyperBackupExplorer.exe` inside `x32dbg`, and
+- live register and thread queries already work through that MCP bridge.
+
+Implication:
+
+- the runtime-observation path should now be treated as `x32dbg` for execution plus `x64dbg-mcp` for scripted control,
+- Ghidra should be treated as a static-analysis environment only for this effort,
+- future notes should not frame the Ghidra debugger as part of the active runtime plan, and
+- the next concrete task is to use the working `x64dbg-mcp` bridge to set the `0x005778C0`, `0x00576080`, and `0x0060D650` breakpoints and capture the live `cType` state for the failing `0x2A` sample.

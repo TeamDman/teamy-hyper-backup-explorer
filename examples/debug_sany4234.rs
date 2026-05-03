@@ -120,6 +120,25 @@ fn read_bucket_index_record_bytes(
     Ok(bytes)
 }
 
+fn read_bucket_window_bytes(
+    backup_root: &std::path::Path,
+    segment_id: u32,
+    bucket_id: u32,
+    bucket_offset: u32,
+    len: usize,
+) -> Result<Vec<u8>> {
+    let path = backup_root
+        .join("Pool")
+        .join("0")
+        .join(segment_id.to_string())
+        .join(format!("{bucket_id}.bucket"));
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(u64::from(bucket_offset)))?;
+    let mut bytes = vec![0_u8; len];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn parse_layout_d_index_offset(second_level: &[u8]) -> Option<u32> {
     (second_level.len() >= 17)
         .then(|| u32::from_be_bytes([second_level[13], second_level[14], second_level[15], second_level[16]]))
@@ -250,6 +269,51 @@ fn probe_lz4_remaps(raw_chunk: &[u8], logical_size: u32, expected_md5: &[u8; 16]
     );
 }
 
+fn probe_extended_lz4_suffixes(
+    label: &str,
+    extended: &[u8],
+    logical_size: u32,
+    expected_md5: &[u8; 16],
+) {
+    let mut found = false;
+    for skip in 0..=32.min(extended.len()) {
+        let candidate = &extended[skip..];
+        if let Ok(decoded) = decompress(
+            candidate,
+            usize::try_from(logical_size).expect("logical size fits usize"),
+        ) {
+            let md5: [u8; 16] = Md5::digest(&decoded).into();
+            if &md5 == expected_md5 {
+                println!(
+                    "    extended_probe raw_block label={label} skip={skip} decoded_len={} md5_match=true head={}",
+                    decoded.len(),
+                    hex_bytes(&decoded[..16.min(decoded.len())]),
+                );
+                found = true;
+            }
+        }
+
+        let mut size_prefixed = Vec::with_capacity(4 + candidate.len());
+        size_prefixed.extend_from_slice(&logical_size.to_le_bytes());
+        size_prefixed.extend_from_slice(candidate);
+        if let Ok(decoded) = decompress_size_prepended(&size_prefixed) {
+            let md5: [u8; 16] = Md5::digest(&decoded).into();
+            if &md5 == expected_md5 {
+                println!(
+                    "    extended_probe prepended label={label} skip={skip} decoded_len={} md5_match=true head={}",
+                    decoded.len(),
+                    hex_bytes(&decoded[..16.min(decoded.len())]),
+                );
+                found = true;
+            }
+        }
+    }
+
+    if !found {
+        println!("    extended_probe label={label} no_md5_match");
+    }
+}
+
 fn probe_trailer_seeded_remaps(
     raw_chunk: &[u8],
     logical_size: u32,
@@ -353,17 +417,33 @@ fn render_resolution(
             )?;
             let head_len = 16.min(bytes.len());
             Ok(format!(
-                "{label}=bucket={}/{} off=0x{:X} chunk_size={} original_size={} flags=0x{:02X} head={}",
+                "{label}=bucket={}/{} off=0x{:X} chunk_size={} original_size={} {} head={}",
                 resolved.bucket_segment_id,
                 resolved.bucket_id,
                 resolved.index_entry.bucket_offset,
                 resolved.index_entry.chunk_size,
                 resolved.index_entry.original_size,
-                resolved.flags,
+                format_chunk_metadata(&resolved),
                 hex_bytes(&bytes[..head_len]),
             ))
         }
     }
+}
+
+fn format_chunk_metadata(
+    resolved: &teamy_hyper_backup_explorer::hyper::index::ResolvedChunkRef,
+) -> String {
+    let mut parts = vec![format!("flags=0x{:02X}", resolved.flags)];
+
+    if let Some(version_id) = resolved.version_id {
+        parts.push(format!("version_id={version_id}"));
+    }
+
+    if let Some(compression_type) = resolved.compression_type {
+        parts.push(format!("compression_type={compression_type}"));
+    }
+
+    parts.join(" ")
 }
 
 fn main() -> Result<()> {
@@ -492,16 +572,18 @@ fn main() -> Result<()> {
                     .as_ref()
                     .is_some_and(|compare| bytes[..head_len] == compare[..head_len]);
                 println!(
-                    "{index}: ref={chunk_ref} bucket={}/{} bucket_off=0x{:X} chunk_size={} original_size={} flags=0x{:02X} match_compare_head={matches_compare_head}",
+                    "{index}: ref={chunk_ref} bucket={}/{} bucket_off=0x{:X} chunk_size={} original_size={} {} match_compare_head={matches_compare_head}",
                     resolved.bucket_segment_id,
                     resolved.bucket_id,
                     resolved.index_entry.bucket_offset,
                     resolved.index_entry.chunk_size,
                     resolved.index_entry.original_size,
-                    resolved.flags,
+                    format_chunk_metadata(&resolved),
                 );
                 println!("    head={}", hex_bytes(&bytes[..head_len]));
-                if index == 0
+                if compare_head.is_some()
+                    && index == 0
+                    && resolved.flags != 0
                     && let Some(record) = candidate_manifest
                         .as_ref()
                         .and_then(|manifest| manifest.records.first())
@@ -542,6 +624,31 @@ fn main() -> Result<()> {
                             record.logical_size,
                             &record.md5,
                             trailer,
+                        );
+                    }
+                }
+                if compare_head.is_none()
+                    && index == 0
+                    && resolved.flags != 0
+                    && let Some(record) = candidate_manifest
+                        .as_ref()
+                        .and_then(|manifest| manifest.records.first())
+                {
+                    for extra_len in [16_usize, 32, 64] {
+                        let extended = read_bucket_window_bytes(
+                            archive.backup_root(),
+                            resolved.bucket_segment_id,
+                            resolved.bucket_id,
+                            resolved.index_entry.bucket_offset,
+                            usize::try_from(resolved.index_entry.chunk_size)
+                                .expect("chunk size fits usize")
+                                + extra_len,
+                        )?;
+                        probe_extended_lz4_suffixes(
+                            &format!("suffix_plus_{extra_len}"),
+                            &extended,
+                            record.logical_size,
+                            &record.md5,
                         );
                     }
                 }

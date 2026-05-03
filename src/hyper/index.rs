@@ -92,6 +92,8 @@ pub struct ResolvedChunkRef {
     pub bucket_segment_id: u32,
     pub bucket_id: u32,
     pub flags: u8,
+    pub version_id: Option<u32>,
+    pub compression_type: Option<u8>,
     pub index_entry: BucketIndexEntry,
 }
 
@@ -234,14 +236,41 @@ fn read_bucket_index_entry_with_layout(
     let mut checksum = [0_u8; 16];
     checksum.copy_from_slice(&bytes[12..28]);
 
+    let trailer = (entry_layout == BucketIndexEntryLayout::LayoutD32)
+        .then(|| u32::from_be_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]));
+    if let Some(trailer) = trailer {
+        let expected_trailer = layout_d_record_trailer_crc32(&bytes[..28]);
+        if trailer != expected_trailer {
+            bail!(
+                "LayoutD32 trailer CRC mismatch in bucket {}/{} at 0x{:X}: expected 0x{:08X}, found 0x{:08X}",
+                bucket_segment_id,
+                bucket_id,
+                bucket_index_offset,
+                expected_trailer,
+                trailer,
+            );
+        }
+    }
+
     Ok(BucketIndexEntry {
         chunk_size: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
         bucket_offset: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
         original_size: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
         checksum,
-        trailer: (entry_layout == BucketIndexEntryLayout::LayoutD32)
-            .then(|| u32::from_be_bytes([bytes[28], bytes[29], bytes[30], bytes[31]])),
+        trailer,
     })
+}
+
+fn layout_d_record_trailer_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg() & 0xEDB8_8320;
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    !crc
 }
 
 /// # Errors
@@ -783,7 +812,7 @@ fn format_hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn format_resolved_branch(branch: &str, resolved: &ResolvedChunkRef) -> String {
-    format!(
+    let mut summary = format!(
         "resolved_by={branch} bucket={}/{} bucket_off=0x{:X} chunk_size={} original_size={} flags=0x{:02X}",
         resolved.bucket_segment_id,
         resolved.bucket_id,
@@ -791,7 +820,17 @@ fn format_resolved_branch(branch: &str, resolved: &ResolvedChunkRef) -> String {
         resolved.index_entry.chunk_size,
         resolved.index_entry.original_size,
         resolved.flags,
-    )
+    );
+
+    if let Some(version_id) = resolved.version_id {
+        summary.push_str(&format!(" version_id={version_id}"));
+    }
+
+    if let Some(compression_type) = resolved.compression_type {
+        summary.push_str(&format!(" compression_type={compression_type}"));
+    }
+
+    summary
 }
 
 /// # Errors
@@ -1102,6 +1141,8 @@ fn resolve_segmented_bucket_entry(
                 bucket_segment_id: candidate.bucket_segment_id,
                 bucket_id: candidate.bucket_id,
                 flags: candidate.flags,
+                version_id: None,
+                compression_type: None,
                 index_entry,
             })
         }
@@ -1193,6 +1234,7 @@ mod tests {
     use super::ContinuationEntryEncoding;
     use super::FileChunkContinuation;
     use super::is_supported_file_chunk_kind;
+    use super::layout_d_record_trailer_crc32;
     use super::parse_aux_direct_descriptor;
     use super::parse_aux_indirect_descriptor_ref;
     use super::parse_aux_second_level_layout_c;
@@ -1368,7 +1410,8 @@ mod tests {
         bucket0_index_bytes[0x1D524..0x1D528].copy_from_slice(&0_u32.to_be_bytes());
         bucket0_index_bytes[0x1D528..0x1D52C].copy_from_slice(&4_u32.to_be_bytes());
         bucket0_index_bytes[0x1D52C..0x1D53C].copy_from_slice(&wrong_checksum);
-        bucket0_index_bytes[0x1D53C..0x1D540].copy_from_slice(&0x1111_1111_u32.to_be_bytes());
+        let wrong_trailer = layout_d_record_trailer_crc32(&bucket0_index_bytes[0x1D520..0x1D53C]);
+        bucket0_index_bytes[0x1D53C..0x1D540].copy_from_slice(&wrong_trailer.to_be_bytes());
         std::fs::write(bucket_segment0_dir.join("20.index"), bucket0_index_bytes)
             .expect("segment 0 index should write");
 
@@ -1381,7 +1424,9 @@ mod tests {
         bucket1_index_bytes[0x1D524..0x1D528].copy_from_slice(&0_u32.to_be_bytes());
         bucket1_index_bytes[0x1D528..0x1D52C].copy_from_slice(&4_u32.to_be_bytes());
         bucket1_index_bytes[0x1D52C..0x1D53C].copy_from_slice(&correct_checksum);
-        bucket1_index_bytes[0x1D53C..0x1D540].copy_from_slice(&0x5124_B91D_u32.to_be_bytes());
+        let correct_trailer =
+            layout_d_record_trailer_crc32(&bucket1_index_bytes[0x1D520..0x1D53C]);
+        bucket1_index_bytes[0x1D53C..0x1D540].copy_from_slice(&correct_trailer.to_be_bytes());
         std::fs::write(bucket_segment1_dir.join("20.index"), bucket1_index_bytes)
             .expect("segment 1 index should write");
 
@@ -1397,7 +1442,123 @@ mod tests {
         assert_eq!(resolved.index_entry.original_size, 4);
         assert_eq!(resolved.index_entry.bucket_offset, 0);
         assert_eq!(resolved.index_entry.checksum, <[u8; 16]>::from(correct_checksum));
-        assert_eq!(resolved.index_entry.trailer, Some(0x5124_B91D));
+        assert_eq!(resolved.index_entry.trailer, Some(correct_trailer));
+    }
+
+    #[test]
+    fn layout_d_live_0x2a_record_trailer_is_crc32_of_first_28_bytes() {
+        let record = [
+            0x00, 0x00, 0x1C, 0x0C, 0x01, 0xDB, 0x7F, 0xEF, 0x00, 0x00, 0x1C, 0x0C, 0xC6,
+            0x81, 0xA4, 0xB4, 0xA0, 0x27, 0xA9, 0x76, 0x8F, 0x18, 0xA3, 0xCA, 0x2D, 0x17,
+            0x8F, 0xF6, 0x51, 0x24, 0xB9, 0x1D,
+        ];
+
+        assert_eq!(
+            layout_d_record_trailer_crc32(&record[..28]),
+            u32::from_be_bytes([record[28], record[29], record[30], record[31]])
+        );
+    }
+
+    #[test]
+    fn parses_aux_second_level_layout_d_live_0x6a_sample() {
+        let raw = [
+            0x00, 0x00, 0x00, 0x01, 0x5A, 0x37, 0xB6, 0x1C, 0x00, 0x00, 0x00, 0x18, 0x6A, 0x00,
+            0x03, 0x01, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        assert_eq!(
+            parse_aux_second_level_layout_d(&raw),
+            Some(BucketEntryCandidate {
+                bucket_segment_id: 1,
+                bucket_id: 24,
+                bucket_index_offset: 0x0003_01E0,
+                flags: 0x6A,
+                entry_layout: BucketIndexEntryLayout::LayoutD32,
+            })
+        );
+    }
+
+    #[test]
+    fn resolves_aux_second_level_layout_d_live_0x6a_sample() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let chunk_index_dir = temp_dir.path().join("chunk_index");
+        let bucket_data_dir = temp_dir.path().join("bucket_data");
+        let bucket_segment0_dir = bucket_data_dir.join("0");
+        let bucket_segment1_dir = bucket_data_dir.join("1");
+        std::fs::create_dir_all(&chunk_index_dir).expect("chunk_index dir should create");
+        std::fs::create_dir_all(&bucket_segment0_dir).expect("bucket segment 0 should create");
+        std::fs::create_dir_all(&bucket_segment1_dir).expect("bucket segment 1 should create");
+
+        let mut first_level = [0_u8; 29];
+        first_level[0] = 0x01;
+        first_level[5..9].copy_from_slice(&64_u32.to_be_bytes());
+        let second_level = [
+            0x00, 0x00, 0x00, 0x01, 0x5A, 0x37, 0xB6, 0x1C, 0x00, 0x00, 0x00, 0x18, 0x6A, 0x00,
+            0x03, 0x01, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        let mut chunk_index_bytes = vec![0_u8; 64 + second_level.len()];
+        chunk_index_bytes[..first_level.len()].copy_from_slice(&first_level);
+        chunk_index_bytes[64..(64 + second_level.len())].copy_from_slice(&second_level);
+        std::fs::write(chunk_index_dir.join("0.idx"), chunk_index_bytes)
+            .expect("chunk index shard should write");
+
+        let wrong_payload = b"seg0";
+        let wrong_checksum = Md5::digest(wrong_payload);
+        std::fs::write(bucket_segment0_dir.join("24.bucket"), wrong_payload)
+            .expect("segment 0 bucket should write");
+        let mut bucket0_index_bytes = vec![0_u8; 0x301E0 + 32];
+        bucket0_index_bytes[0x301E0..0x301E4].copy_from_slice(&4_u32.to_be_bytes());
+        bucket0_index_bytes[0x301E4..0x301E8].copy_from_slice(&0_u32.to_be_bytes());
+        bucket0_index_bytes[0x301E8..0x301EC].copy_from_slice(&4_u32.to_be_bytes());
+        bucket0_index_bytes[0x301EC..0x301FC].copy_from_slice(&wrong_checksum);
+        let wrong_trailer = layout_d_record_trailer_crc32(&bucket0_index_bytes[0x301E0..0x301FC]);
+        bucket0_index_bytes[0x301FC..0x30200].copy_from_slice(&wrong_trailer.to_be_bytes());
+        std::fs::write(bucket_segment0_dir.join("24.index"), bucket0_index_bytes)
+            .expect("segment 0 index should write");
+
+        let correct_payload = b"seg1-layoutd-6a";
+        let correct_checksum = Md5::digest(correct_payload);
+        std::fs::write(bucket_segment1_dir.join("24.bucket"), correct_payload)
+            .expect("segment 1 bucket should write");
+        let mut bucket1_index_bytes = vec![0_u8; 0x301E0 + 32];
+        bucket1_index_bytes[0x301E0..0x301E4].copy_from_slice(&15_u32.to_be_bytes());
+        bucket1_index_bytes[0x301E4..0x301E8].copy_from_slice(&0_u32.to_be_bytes());
+        bucket1_index_bytes[0x301E8..0x301EC].copy_from_slice(&15_u32.to_be_bytes());
+        bucket1_index_bytes[0x301EC..0x301FC].copy_from_slice(&correct_checksum);
+        let correct_trailer =
+            layout_d_record_trailer_crc32(&bucket1_index_bytes[0x301E0..0x301FC]);
+        bucket1_index_bytes[0x301FC..0x30200].copy_from_slice(&correct_trailer.to_be_bytes());
+        std::fs::write(bucket_segment1_dir.join("24.index"), bucket1_index_bytes)
+            .expect("segment 1 index should write");
+
+        let resolved = resolve_chunk_ref(&chunk_index_dir, &bucket_data_dir, 0)
+            .expect("chunk ref should resolve from layout_d 0x6A sample");
+        let ChunkRefResolution::Data(resolved) = resolved else {
+            panic!("chunk ref should produce data");
+        };
+        assert_eq!(resolved.bucket_segment_id, 1);
+        assert_eq!(resolved.bucket_id, 24);
+        assert_eq!(resolved.flags, 0x6A);
+        assert_eq!(resolved.index_entry.chunk_size, 15);
+        assert_eq!(resolved.index_entry.original_size, 15);
+        assert_eq!(resolved.index_entry.bucket_offset, 0);
+        assert_eq!(resolved.index_entry.checksum, <[u8; 16]>::from(correct_checksum));
+        assert_eq!(resolved.index_entry.trailer, Some(correct_trailer));
+    }
+
+    #[test]
+    fn layout_d_live_0x6a_record_trailer_is_crc32_of_first_28_bytes() {
+        let record = [
+            0x00, 0x00, 0x22, 0x52, 0x03, 0x04, 0x98, 0x29, 0x00, 0x00, 0x22, 0x52, 0x7E,
+            0x92, 0x93, 0x74, 0x82, 0xBD, 0x77, 0xA9, 0x35, 0x83, 0x26, 0x72, 0x99, 0xF5,
+            0xDF, 0xEF, 0x1C, 0x8C, 0xF1, 0xE6,
+        ];
+
+        assert_eq!(
+            layout_d_record_trailer_crc32(&record[..28]),
+            u32::from_be_bytes([record[28], record[29], record[30], record[31]])
+        );
     }
 
     #[test]

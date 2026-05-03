@@ -35,6 +35,64 @@ The implementation order should follow these constraints:
 - Current Rust workbench repository:
   - `teamy-hyper-backup-explorer`
 
+## Runtime Debugging Resources Now Available
+
+The next reverse-engineering slice is no longer limited to static analysis. A local x64dbg toolchain is now present.
+
+Confirmed local assets:
+
+- runnable x64dbg snapshot distribution:
+  - `G:\Programming\debugger\snapshot_2026-04-20_19-04\release\x32\x32dbg.exe`
+  - `G:\Programming\debugger\snapshot_2026-04-20_19-04\release\x64\`
+- additional packaged debugger releases:
+  - `G:\Programming\debugger\release32-0.6.1-green_pepe`
+  - `G:\Programming\debugger\release64-0.6.1-green_pepe`
+- local source checkout for x64dbg itself:
+  - `G:\Programming\Repos\x64dbg`
+- local source checkout for the automation plugin:
+  - `G:\Programming\Repos\x64dbg-automate`
+- local source checkout for the higher-level x64dbg skills package:
+  - `G:\Programming\Repos\x64dbg-skills`
+- local source checkout for an x64dbg MCP bridge plugin/server:
+  - `G:\Programming\debugger\x64dbgmcp`
+
+Important interpretation:
+
+- the `green_pepe` folders are debugger distributions, not the automation/MCP plugin itself,
+- the automation/plugin side lives in `x64dbg-automate`, which builds debugger plugins such as `.dp32` / `.dp64`, and
+- `x64dbgmcp` is a separate x64dbg MCP bridge project, not the same thing as `x64dbg-automate`,
+- `x64dbgmcp` explicitly supports both x32dbg and x64dbg and can build both `dp32` and `dp64` plugins,
+- because `HyperBackupExplorer.exe` is a 32-bit target, the immediate runtime-debug path should use `x32dbg.exe` and the 32-bit plugin build when automation is needed.
+
+Operational implication:
+
+- we now have a credible local route for live breakpoint and watchpoint work on the vendor EXE through `x32dbg`,
+- Ghidra should now be treated as a static-analysis-only tool for this project rather than part of the live debugger plan,
+- the next runtime-debug task should treat plain x32dbg as the baseline path,
+- `x64dbgmcp` is now the most directly relevant local candidate for an MCP-backed x32dbg workflow, and
+- `x64dbg-automate` remains useful as a lower-level automation/plugin option rather than the only automation path.
+
+Build-shape facts confirmed from `x64dbgmcp`:
+
+- the project is a CMake-based x64dbg plugin build named `MCPx64dbg`,
+- it supports a superbuild target that produces both 32-bit and 64-bit plugins,
+- the 32-bit build emits a `.dp32` plugin suitable for `x32dbg`,
+- it can auto-download the pinned x64dbg plugin SDK when configured with `-DX64DBG_DOWNLOAD_SDK=ON`, and
+- its README expects a companion Python MCP server script from `src/` plus `pip install mcp requests` on the host side.
+
+Local validation completed on 2026-05-03:
+
+- `x64dbgmcp` configured successfully for Win32 with `-DBUILD_BOTH_ARCHES=OFF -DX64DBG_DOWNLOAD_SDK=ON`,
+- the repo needed a small bootstrap fix so CMake creates `deps/` before extracting the downloaded plugin SDK,
+- `cmake --build build32 --config Release` succeeded and produced `G:\Programming\debugger\x64dbgmcp\build32\Release\MCPx64dbg.dp32`,
+- that `MCPx64dbg.dp32` build has already been copied into `G:\Programming\debugger\snapshot_2026-04-20_19-04\release\x32\plugins\MCPx64dbg.dp32`,
+- the Python side already imports cleanly in the current environment, and
+- the plugin defaults to a loopback HTTP server on `http://127.0.0.1:8888/`, which matches the Python wrapper default,
+- the VS Code MCP configuration now points `x64dbg-mcp` at `G:\Programming\debugger\x64dbgmcp\src\x64dbg.py serve`,
+- the `x64dbg-mcp` tool surface is live in the current workspace,
+- `x32dbg` has successfully launched `HyperBackupExplorer.exe` through the MCP bridge, and
+- register and thread inspection through the MCP bridge already works against the live target.
+
 ## Facts Confirmed So Far
 
 From the sample backup and the reverse-engineering artifacts we already know:
@@ -292,3 +350,70 @@ The next implementation pass after the current session shell is:
 2. Extend the current copy path to support the alternate small-file virtual-file format and any transformed chunks.
 3. Detect and handle compression and encryption when `chunk_size != original_size` or descriptor flags require it.
 4. Add directory copy and more ergonomic REPL argument handling.
+
+## Current Reverse-Engineering Slice
+
+The highest-value active blocker is no longer general bucket parsing. It is the missing live `compression_type` / `cType` population used by the vendor during transformed-chunk restore.
+
+What is already established:
+
+- `bucket_index_adapter_get_compression_type` reaches `file_index_get_current_record_compression_type`,
+- that accessor checks a live metadata flag at `+0x8C` and then dereferences a byte pointer at `+0xB0`,
+- several nearby static candidates have now been ruled out as the concrete writer for those fields, and
+- the Rust-side preview failure for the real `0x2A` JPG remains blocked on this exact live metadata path.
+
+### Runtime Observation Plan
+
+Goal:
+Catch the exact runtime write or live value for the vendor's current-record `cType` while reproducing the failing preview.
+
+Tooling boundary for this slice:
+
+- use Ghidra MCP only for static disassembly, naming, and control-flow/data-layout recovery,
+- use `x32dbg` for all live execution, breakpoints, watchpoints, and process-state inspection, and
+- use `x64dbgmcp` as the MCP bridge that drives `x32dbg` when we want scripted debugger interaction.
+
+Preferred local tool:
+
+- `G:\Programming\debugger\snapshot_2026-04-20_19-04\release\x32\x32dbg.exe`
+
+Preferred bridge options, in order:
+
+1. plain manual x32dbg breakpoints/watchpoints,
+2. `x64dbgmcp` if we want MCP-driven debugger control for the same x32 target,
+3. `x64dbg-automate` if we want a lower-level RPC/plugin workflow instead.
+
+Immediate MCP bring-up steps now that `x64dbgmcp` is built:
+
+1. launch `G:\Programming\debugger\snapshot_2026-04-20_19-04\release\x32\x32dbg.exe`,
+2. confirm the plugin loads by checking the x32dbg log for `x64dbg HTTP Server started on port 8888`,
+3. if needed, verify `http://127.0.0.1:8888/` responds while x32dbg is running,
+4. run `py -3 G:\Programming\debugger\x64dbgmcp\src\x64dbg.py --x64dbg-url http://127.0.0.1:8888/ <tool> ...` or use the same script as the MCP server entrypoint, and
+5. use that live connection to drive the existing breakpoint/watchpoint plan for the failing `0x2A` preview sample.
+
+Initial breakpoint targets in `HyperBackupExplorer.exe`:
+
+- `bucket_index_adapter_read_record` at `0x005778C0`
+- `bucket_index_adapter_get_compression_type` at `0x00576080`
+- `file_index_get_current_record_compression_type` at `0x0060D650`
+
+Concrete runtime objective:
+
+1. break while reproducing preview for `/mariabackups/historian/Phillips/Items/00/00000PORTRAIT_00000_BURST20190427213248464(rev 0).jpg`,
+2. capture the live adapter object pointer from `ECX`,
+3. inspect `DWORD [ECX + 0x8C]`, `DWORD [ECX + 0xB0]`, and `BYTE [[ECX + 0xB0]]` when valid,
+4. set hardware write breakpoints on `ECX + 0x8C` and `ECX + 0xB0`, and
+5. identify the first instruction and call stack that populate those fields for the failing sample.
+
+Exit criteria for this slice:
+
+- we know the actual runtime `cType` byte for the failing `0x2A` sample, or
+- we identify the exact writer that populates the live `+0x8C` / `+0xB0` metadata fields.
+
+Why this slice now comes first:
+
+- static RE has already ruled out another layer of obvious parser and wrapper candidates,
+- the x32dbg distribution is now locally available,
+- the dedicated local x64dbg MCP bridge is now built, installed, and already attached to a live `HyperBackupExplorer.exe` session,
+- Ghidra is no longer part of the live-debugger decision tree for this effort,
+- and getting the runtime write site is the shortest path from current uncertainty to a Rust-side fix that stops guessing from coarse descriptor flags.
