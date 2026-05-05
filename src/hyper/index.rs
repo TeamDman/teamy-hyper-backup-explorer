@@ -1116,6 +1116,8 @@ fn resolve_segmented_bucket_entry(
     bucket_data_dir: &Path,
     candidate: BucketEntryCandidate,
 ) -> Option<ResolvedChunkRef> {
+    let candidate = normalize_bucket_entry_candidate(bucket_data_dir, candidate)?;
+
     if candidate.bucket_id == 0 {
         return None;
     }
@@ -1148,6 +1150,35 @@ fn resolve_segmented_bucket_entry(
         }
         _ => None,
     }
+}
+
+fn normalize_bucket_entry_candidate(
+    bucket_data_dir: &Path,
+    mut candidate: BucketEntryCandidate,
+) -> Option<BucketEntryCandidate> {
+    if candidate.bucket_id == 0 {
+        return None;
+    }
+
+    if candidate.entry_layout != BucketIndexEntryLayout::LayoutD32 {
+        return Some(candidate);
+    }
+
+    for _ in 0..1024 {
+        let index_path = bucket_data_dir
+            .join(candidate.bucket_segment_id.to_string())
+            .join(format!("{}.index", candidate.bucket_id));
+        let index_len = std::fs::metadata(&index_path).ok()?.len();
+        let index_len_u32 = u32::try_from(index_len).ok()?;
+        if candidate.bucket_index_offset < index_len_u32 {
+            return Some(candidate);
+        }
+
+        candidate.bucket_index_offset -= index_len_u32;
+        candidate.bucket_id = candidate.bucket_id.checked_add(1)?;
+    }
+
+    None
 }
 
 fn scan_bucket_entry_candidates(bucket_data_dir: &Path, raw: &[u8]) -> Option<ResolvedChunkRef> {
@@ -1605,6 +1636,65 @@ mod tests {
         assert_eq!(resolved.index_entry.bucket_offset, 0);
         assert_eq!(resolved.index_entry.checksum, <[u8; 16]>::from(correct_checksum));
         assert_eq!(resolved.index_entry.trailer, Some(correct_trailer));
+    }
+
+    #[test]
+    fn resolves_aux_second_level_layout_d_when_bucket_index_offset_rolls_into_next_bucket() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let chunk_index_dir = temp_dir.path().join("chunk_index");
+        let bucket_data_dir = temp_dir.path().join("bucket_data");
+        let bucket_segment1_dir = bucket_data_dir.join("1");
+        std::fs::create_dir_all(&chunk_index_dir).expect("chunk_index dir should create");
+        std::fs::create_dir_all(&bucket_segment1_dir).expect("bucket segment 1 should create");
+
+        let mut first_level = [0_u8; 29];
+        first_level[0] = 0x01;
+        first_level[5..9].copy_from_slice(&64_u32.to_be_bytes());
+        let second_level = [
+            0x00, 0x00, 0x00, 0x01, 0xF1, 0x59, 0x95, 0x26, 0x00, 0x00, 0x00, 0x18, 0xD5,
+            0x00, 0x03, 0x1F, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ];
+        let mut chunk_index_bytes = vec![0_u8; 64 + second_level.len()];
+        chunk_index_bytes[..first_level.len()].copy_from_slice(&first_level);
+        chunk_index_bytes[64..(64 + second_level.len())].copy_from_slice(&second_level);
+        std::fs::write(chunk_index_dir.join("0.idx"), chunk_index_bytes)
+            .expect("chunk index shard should write");
+
+        let bucket24_index_bytes = vec![0_u8; 0x31D00];
+        std::fs::write(bucket_segment1_dir.join("24.index"), bucket24_index_bytes)
+            .expect("bucket 24 index should write");
+
+        let payload = b"layout-d-rollover-payload";
+        let checksum = Md5::digest(payload);
+        std::fs::write(bucket_segment1_dir.join("25.bucket"), payload)
+            .expect("bucket 25 should write");
+        let mut bucket25_index_bytes = vec![0_u8; 0x260 + 32];
+        bucket25_index_bytes[0x260..0x264]
+            .copy_from_slice(&(u32::try_from(payload.len()).expect("len fits u32")).to_be_bytes());
+        bucket25_index_bytes[0x264..0x268].copy_from_slice(&0_u32.to_be_bytes());
+        bucket25_index_bytes[0x268..0x26C]
+            .copy_from_slice(&(u32::try_from(payload.len()).expect("len fits u32")).to_be_bytes());
+        bucket25_index_bytes[0x26C..0x27C].copy_from_slice(&checksum);
+        let trailer = layout_d_record_trailer_crc32(&bucket25_index_bytes[0x260..0x27C]);
+        bucket25_index_bytes[0x27C..0x280].copy_from_slice(&trailer.to_be_bytes());
+        std::fs::write(bucket_segment1_dir.join("25.index"), bucket25_index_bytes)
+            .expect("bucket 25 index should write");
+
+        let resolved = resolve_chunk_ref(&chunk_index_dir, &bucket_data_dir, 0)
+            .expect("chunk ref should resolve from rollover layout_d sample");
+        let ChunkRefResolution::Data(resolved) = resolved else {
+            panic!("chunk ref should produce data");
+        };
+
+        assert_eq!(resolved.bucket_segment_id, 1);
+        assert_eq!(resolved.bucket_id, 25);
+        assert_eq!(resolved.flags, 0xD5);
+        assert_eq!(resolved.index_entry.bucket_offset, 0);
+        assert_eq!(resolved.index_entry.chunk_size, u32::try_from(payload.len()).expect("len fits u32"));
+        assert_eq!(resolved.index_entry.original_size, u32::try_from(payload.len()).expect("len fits u32"));
+        assert_eq!(resolved.index_entry.checksum, <[u8; 16]>::from(checksum));
+        assert_eq!(resolved.index_entry.trailer, Some(trailer));
     }
 
     #[test]
