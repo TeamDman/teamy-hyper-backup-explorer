@@ -359,6 +359,10 @@ pub fn is_previewable_image_name(name: &str) -> bool {
         })
 }
 
+pub fn validate_previewable_file_bytes(file_name: &str, bytes: &[u8]) -> eyre::Result<()> {
+    decode_dynamic_image(file_name, bytes).map(|_| ())
+}
+
 fn decode_image(
     file_name: &str,
     bytes: &[u8],

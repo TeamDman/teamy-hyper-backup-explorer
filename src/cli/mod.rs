@@ -4,12 +4,14 @@ pub mod global_args;
 pub mod home;
 pub mod open;
 pub mod ui;
+pub mod validate;
 
 use crate::cli::cache::CacheArgs;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::home::HomeArgs;
 use crate::cli::open::OpenArgs;
 use crate::cli::ui::UiArgs;
+use crate::cli::validate::ValidateArgs;
 use arbitrary::Arbitrary;
 use eyre::Context;
 use facet::Facet;
@@ -74,6 +76,8 @@ pub enum Command {
     Open(OpenArgs),
     /// Open a native UI for exploring a backup.
     Ui(UiArgs),
+    /// Validate a virtual file or directory by reading files through extraction and decoding known file types.
+    Validate(ValidateArgs),
 }
 
 impl Command {
@@ -86,6 +90,7 @@ impl Command {
             Command::Home(args) => args.invoke().await,
             Command::Open(args) => args.invoke().await,
             Command::Ui(args) => args.invoke(),
+            Command::Validate(args) => args.invoke().await,
         }
     }
 }

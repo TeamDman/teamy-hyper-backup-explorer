@@ -3,3 +3,4 @@ ignore
 *.tracy
 scratch_inspect_vkey.py
 temp_layout_probe.pdb
+out/
