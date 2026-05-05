@@ -4,8 +4,12 @@ use rusqlite::Connection;
 use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+
+const CAND_FILE_HEADER_LEN: usize = 64;
+const CAND_FILE_HEADER_MAGIC: [u8; 4] = [0x70, 0x53, 0xA8, 0x6E];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileInfoDatabaseSummary {
@@ -39,7 +43,22 @@ pub struct CandidateChunkRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateChunkManifest {
     pub cand_id: i64,
+    pub source: CandidateChunkManifestSource,
     pub records: Vec<CandidateChunkRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateChunkManifestSource {
+    Direct,
+    FileIndirection,
+    CandFileSidecar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateChunkBlobKind {
+    Manifest,
+    FileIndirection { target_cand_id: i64 },
+    Ignore,
 }
 
 impl CandidateChunkManifest {
@@ -161,33 +180,146 @@ pub fn load_candidate_chunk_manifest(
         return Ok(None);
     };
 
-    let manifest_bytes = connection
-        .query_row(
-            "SELECT CAST(cand_chunks AS BLOB) FROM candidate_chunk WHERE cand_id = ?1",
-            params![cand_id],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .wrap_err_with(|| {
-            format!(
-                "Failed to load candidate chunk manifest {cand_id} from {}",
-                path.display()
-            )
-        })?;
-
-    manifest_bytes
-        .map(|bytes| {
-            if bytes.len() < 40 {
-                return Ok(None);
-            }
-
-            parse_candidate_chunk_manifest(cand_id, &bytes).map(Some)
-        })
-        .transpose()
-        .map(Option::flatten)
+    load_candidate_chunk_manifest_by_id(&connection, path, cand_id)
 }
 
-fn parse_candidate_chunk_manifest(cand_id: i64, bytes: &[u8]) -> Result<CandidateChunkManifest> {
+fn load_candidate_chunk_manifest_by_id(
+    connection: &Connection,
+    path: &Path,
+    cand_id: i64,
+) -> Result<Option<CandidateChunkManifest>> {
+    let mut current_cand_id = cand_id;
+    let mut source = CandidateChunkManifestSource::Direct;
+    for _ in 0..8 {
+        let Some(bytes) = connection
+            .query_row(
+                "SELECT CAST(cand_chunks AS BLOB) FROM candidate_chunk WHERE cand_id = ?1",
+                params![current_cand_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .wrap_err_with(|| {
+                format!(
+                    "Failed to load candidate chunk manifest {current_cand_id} from {}",
+                    path.display()
+                )
+            })?
+        else {
+            return Ok(None);
+        };
+
+        match classify_candidate_chunk_blob(&bytes)? {
+            CandidateChunkBlobKind::Manifest => {
+                return parse_candidate_chunk_manifest(current_cand_id, source, &bytes).map(Some);
+            }
+            CandidateChunkBlobKind::FileIndirection { target_cand_id } => {
+                if let Some(sidecar_manifest) =
+                    load_candidate_chunk_manifest_sidecar(path, target_cand_id)?
+                {
+                    return Ok(Some(sidecar_manifest));
+                }
+                source = CandidateChunkManifestSource::FileIndirection;
+                current_cand_id = target_cand_id;
+            }
+            CandidateChunkBlobKind::Ignore => return Ok(None),
+        }
+    }
+
+    eyre::bail!(
+        "Candidate chunk manifest indirection exceeded depth limit starting from {cand_id}"
+    );
+}
+
+fn load_candidate_chunk_manifest_sidecar(
+    candidate_db_path: &Path,
+    cand_id: i64,
+) -> Result<Option<CandidateChunkManifest>> {
+    if cand_id < 0 {
+        return Ok(None);
+    }
+
+    let Some(config_dir) = candidate_db_path.parent() else {
+        return Ok(None);
+    };
+
+    let sidecar_path = config_dir
+        .join("@cand_file")
+        .join((cand_id / 4096).to_string())
+        .join(format!("{cand_id}_1.cand"));
+    if !sidecar_path.is_file() {
+        return Ok(None);
+    }
+
+    let bytes = fs::read(&sidecar_path)
+        .wrap_err_with(|| format!("Failed to read candidate sidecar {}", sidecar_path.display()))?;
+    parse_candidate_chunk_manifest_sidecar(cand_id, &bytes).map(Some)
+}
+
+fn parse_candidate_chunk_manifest_sidecar(
+    cand_id: i64,
+    bytes: &[u8],
+) -> Result<CandidateChunkManifest> {
+    if bytes.len() < CAND_FILE_HEADER_LEN {
+        eyre::bail!(
+            "Candidate sidecar manifest {cand_id} has {} bytes, which is too short for the 64-byte header",
+            bytes.len()
+        );
+    }
+    if bytes[..4] != CAND_FILE_HEADER_MAGIC {
+        eyre::bail!(
+            "Candidate sidecar manifest {cand_id} has an unexpected header magic"
+        );
+    }
+
+    let declared_size = usize::try_from(u32::from_be_bytes([
+        bytes[24], bytes[25], bytes[26], bytes[27],
+    ]))
+    .wrap_err_with(|| format!("Candidate sidecar manifest {cand_id} declares an invalid size"))?;
+    if declared_size != bytes.len() {
+        eyre::bail!(
+            "Candidate sidecar manifest {cand_id} declares {} bytes but file has {} bytes",
+            declared_size,
+            bytes.len()
+        );
+    }
+
+    parse_candidate_chunk_manifest(
+        cand_id,
+        CandidateChunkManifestSource::CandFileSidecar,
+        &bytes[CAND_FILE_HEADER_LEN..],
+    )
+}
+
+fn classify_candidate_chunk_blob(bytes: &[u8]) -> Result<CandidateChunkBlobKind> {
+    if bytes.len() >= 40 {
+        return Ok(CandidateChunkBlobKind::Manifest);
+    }
+
+    if let Some(target_cand_id) = parse_file_candidate_chunk_indirection(bytes)? {
+        return Ok(CandidateChunkBlobKind::FileIndirection { target_cand_id });
+    }
+
+    Ok(CandidateChunkBlobKind::Ignore)
+}
+
+fn parse_file_candidate_chunk_indirection(bytes: &[u8]) -> Result<Option<i64>> {
+    if bytes.len() != 12 || &bytes[..4] != b"FILE" {
+        return Ok(None);
+    }
+
+    let target_cand_id = u64::from_be_bytes([
+        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+    ]);
+    Ok(Some(i64::try_from(target_cand_id).wrap_err_with(|| {
+        format!("FILE candidate indirection target {target_cand_id} exceeds i64")
+    })?))
+}
+
+fn parse_candidate_chunk_manifest(
+    cand_id: i64,
+    source: CandidateChunkManifestSource,
+    bytes: &[u8],
+) -> Result<CandidateChunkManifest> {
     if bytes.len() % 40 != 0 {
         eyre::bail!(
             "Candidate chunk manifest {cand_id} has {} bytes, which is not divisible by 40",
@@ -238,7 +370,11 @@ fn parse_candidate_chunk_manifest(cand_id: i64, bytes: &[u8]) -> Result<Candidat
         });
     }
 
-    Ok(CandidateChunkManifest { cand_id, records })
+    Ok(CandidateChunkManifest {
+        cand_id,
+        source,
+        records,
+    })
 }
 
 fn query_u64(connection: &Connection, sql: &str) -> Result<u64> {
@@ -251,6 +387,7 @@ fn query_u64(connection: &Connection, sql: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::load_candidate_chunk_manifest;
+    use super::CandidateChunkManifestSource;
     use rusqlite::params;
 
     #[test]
@@ -320,12 +457,117 @@ mod tests {
         connection
             .execute(
                 "INSERT INTO candidate_chunk(cand_id, cand_chunks, db_version) VALUES(?1, ?2, 2)",
-                params![2241371_i64, b"FILE\0\0\0\0\0\x01\xA7\x1B".to_vec()],
+                params![2241371_i64, b"SHORT-BLOB".to_vec()],
             )
             .expect("short blob row should insert");
 
         let loaded = load_candidate_chunk_manifest(path.path(), &[0xAA, 0xBB, 0xCC])
             .expect("load should succeed");
         assert_eq!(loaded, None);
+    }
+
+    #[test]
+    fn follows_file_candidate_chunk_indirection_to_manifest() {
+        let path = tempfile::NamedTempFile::new().expect("temp db should create");
+        let connection = rusqlite::Connection::open(path.path()).expect("temp db should open");
+        connection
+            .execute_batch(
+                "CREATE TABLE candid_map(name_id_v2 BLOB, cand_id INTEGER);
+                 CREATE TABLE candidate_chunk(cand_id INTEGER, cand_chunks BLOB, db_version INTEGER);",
+            )
+            .expect("schema should create");
+
+        connection
+            .execute(
+                "INSERT INTO candid_map(name_id_v2, cand_id) VALUES(?1, ?2)",
+                params![vec![0xAA_u8, 0xBB, 0xCC], 7_i64],
+            )
+            .expect("map row should insert");
+        connection
+            .execute(
+                "INSERT INTO candidate_chunk(cand_id, cand_chunks, db_version) VALUES(?1, ?2, 2)",
+                params![7_i64, b"FILE\0\0\0\0\0\0\0*".to_vec()],
+            )
+            .expect("FILE indirection row should insert");
+
+        let manifest: [u8; 40] = [
+            0x43, 0x1E, 0x19, 0xAE, 0x33, 0x4A, 0xF0, 0x13, 0x76, 0xC9, 0x12, 0x66,
+            0x48, 0xFF, 0x95, 0xBE, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x1E, 0x83,
+            0x00, 0x00, 0x00, 0x02, 0xA5, 0x28, 0xBF, 0xFE, 0x00, 0x00, 0x1C, 0xFA,
+            0xE5, 0xE6, 0x4E, 0x4A,
+        ];
+        connection
+            .execute(
+                "INSERT INTO candidate_chunk(cand_id, cand_chunks, db_version) VALUES(?1, ?2, 2)",
+                params![42_i64, manifest.to_vec()],
+            )
+            .expect("manifest row should insert");
+
+        let loaded = load_candidate_chunk_manifest(path.path(), &[0xAA, 0xBB, 0xCC])
+            .expect("manifest should load")
+            .expect("manifest should exist");
+        assert_eq!(loaded.cand_id, 42);
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].flags, 1);
+        assert_eq!(loaded.records[0].logical_size, 0x1E83);
+        assert_eq!(loaded.records[0].chunk_ref, 0x0000_0002_A528_BFFE);
+        assert_eq!(loaded.records[0].next_logical_size, 0x1CFA);
+        assert_eq!(loaded.records[0].crc32, 0xE5E6_4E4A);
+    }
+
+    #[test]
+    fn follows_file_candidate_chunk_indirection_to_cand_file_sidecar_manifest() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let db_path = temp_dir.path().join("candidate_chunk.db");
+        let connection = rusqlite::Connection::open(&db_path).expect("temp db should open");
+        connection
+            .execute_batch(
+                "CREATE TABLE candid_map(name_id_v2 BLOB, cand_id INTEGER);
+                 CREATE TABLE candidate_chunk(cand_id INTEGER, cand_chunks BLOB, db_version INTEGER);",
+            )
+            .expect("schema should create");
+
+        connection
+            .execute(
+                "INSERT INTO candid_map(name_id_v2, cand_id) VALUES(?1, ?2)",
+                params![vec![0xAA_u8, 0xBB, 0xCC], 7_i64],
+            )
+            .expect("map row should insert");
+        connection
+            .execute(
+                "INSERT INTO candidate_chunk(cand_id, cand_chunks, db_version) VALUES(?1, ?2, 2)",
+                params![7_i64, b"FILE\0\0\0\0\0\0\0*".to_vec()],
+            )
+            .expect("FILE indirection row should insert");
+
+        let sidecar_dir = temp_dir.path().join("@cand_file").join("0");
+        std::fs::create_dir_all(&sidecar_dir).expect("sidecar dir should create");
+        let manifest: [u8; 80] = [
+            0x43, 0x1E, 0x19, 0xAE, 0x33, 0x4A, 0xF0, 0x13, 0x76, 0xC9, 0x12, 0x66,
+            0x48, 0xFF, 0x95, 0xBE, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x1E, 0x83,
+            0x00, 0x00, 0x00, 0x02, 0xA5, 0x28, 0xBF, 0xFE, 0x00, 0x00, 0x1C, 0xFA,
+            0xE5, 0xE6, 0x4E, 0x4A, 0x66, 0x7B, 0x9E, 0xFF, 0x8F, 0x9B, 0x30, 0x0A,
+            0x64, 0xB9, 0x0A, 0x40, 0x7A, 0xA1, 0x75, 0xED, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x1C, 0xFA, 0x00, 0x00, 0x00, 0x02, 0xA5, 0x28, 0xC0, 0x1B,
+            0x00, 0x00, 0x1C, 0xE7, 0x37, 0x1D, 0xB5, 0x62,
+        ];
+        let mut sidecar = Vec::with_capacity(64 + manifest.len());
+        sidecar.extend_from_slice(&[0x70, 0x53, 0xA8, 0x6E]);
+        sidecar.extend_from_slice(&[0; 20]);
+        sidecar.extend_from_slice(&(u32::try_from(64 + manifest.len()).expect("len fits u32")).to_be_bytes());
+        sidecar.extend_from_slice(&[0; 36]);
+        sidecar.extend_from_slice(&manifest);
+        std::fs::write(sidecar_dir.join("42_1.cand"), sidecar).expect("sidecar should write");
+
+        let loaded = load_candidate_chunk_manifest(&db_path, &[0xAA, 0xBB, 0xCC])
+            .expect("manifest should load")
+            .expect("manifest should exist");
+        assert_eq!(loaded.cand_id, 42);
+        assert_eq!(loaded.source, CandidateChunkManifestSource::CandFileSidecar);
+        assert_eq!(loaded.records.len(), 2);
+        assert_eq!(loaded.records[0].logical_size, 0x1E83);
+        assert_eq!(loaded.records[0].chunk_ref, 0x0000_0002_A528_BFFE);
+        assert_eq!(loaded.records[0].next_logical_size, 0x1CFA);
+        assert_eq!(loaded.records[0].crc32, 0xE5E6_4E4A);
     }
 }

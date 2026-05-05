@@ -213,7 +213,6 @@ impl eframe::App for HyperBackupUiApp {
         self.poll_backup_tree_discovery();
         self.poll_file_types();
         self.sync_backup_tree_flatten_discovery();
-        self.ensure_file_type_scan();
         self.handle_history_pointer_buttons(ctx);
         self.handle_random_selection_hotkey(ctx);
         self.preview_load.hover_seen_this_frame = false;
@@ -498,6 +497,7 @@ impl HyperBackupUiApp {
                         self.status_message = Some(format!("Dequeued {}", output_path.display()));
                     }
                 }
+                HyperBackupUiAction::StartFileTypeScan => self.ensure_file_type_scan(),
             }
         }
     }

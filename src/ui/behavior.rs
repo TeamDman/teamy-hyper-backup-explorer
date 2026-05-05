@@ -163,6 +163,7 @@ pub enum HyperBackupUiAction {
     SetDecompressionPaused(bool),
     SetDecompressionConcurrency(usize),
     DequeueDecompression(PathBuf),
+    StartFileTypeScan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +266,7 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                     self.file_type_summary,
                     self.file_type_loading,
                     self.file_type_error,
+                    self.actions,
                 );
             }
             HyperBackupUiPane::Inspector => {
@@ -996,14 +998,31 @@ fn draw_file_types_pane(
     file_type_summary: Option<&FileTypeSummary>,
     file_type_loading: bool,
     file_type_error: Option<&str>,
+    actions: &mut Vec<HyperBackupUiAction>,
 ) {
+    if !file_type_loading {
+        let button_label = if file_type_summary.is_some() || file_type_error.is_some() {
+            "load file types summary"
+        } else {
+            "load file types summary"
+        };
+        if ui.button(button_label).clicked() {
+            actions.push(HyperBackupUiAction::StartFileTypeScan);
+        }
+        ui.separator();
+    }
+
     if let Some(error) = file_type_error {
         ui.colored_label(ui.visuals().error_fg_color, error);
         return;
     }
 
     let Some(file_type_summary) = file_type_summary else {
-        ui.label("Scanning file types...");
+        if file_type_loading {
+            ui.label("Scanning file types...");
+        } else {
+            ui.label("File type summary has not been loaded yet.");
+        }
         return;
     };
 

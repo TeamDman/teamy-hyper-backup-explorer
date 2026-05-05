@@ -12,6 +12,7 @@ use crate::hyper::index::read_virtual_file_record;
 use crate::hyper::index::resolve_aux_chunk_ref;
 use crate::hyper::index::resolve_chunk_ref;
 use crate::hyper::sqlite::CandidateChunkManifest;
+use crate::hyper::sqlite::CandidateChunkManifestSource;
 use crate::hyper::sqlite::CandidateChunkRecord;
 use crate::hyper::sqlite::load_candidate_chunk_manifest;
 use crate::hyper::vfs::EntryKind;
@@ -225,12 +226,23 @@ impl CandidateChunkWindow {
 
 impl<W: Write> CopyState<'_, W> {
     fn next_candidate_window(&mut self, chunk_ref: u64) -> Option<CandidateChunkWindow> {
-        let records = &self.candidate_manifest.as_ref()?.records;
+        let manifest = self.candidate_manifest.as_ref()?;
+        let records = &manifest.records;
         let record_index = self.next_candidate_record_index;
         let current = records.get(record_index)?.clone();
         let next = records.get(record_index + 1).cloned();
+
+        let matches_current_chunk = match manifest.source {
+            CandidateChunkManifestSource::Direct
+            | CandidateChunkManifestSource::CandFileSidecar => current.chunk_ref == chunk_ref,
+            CandidateChunkManifestSource::FileIndirection => true,
+        };
+        if !matches_current_chunk {
+            return None;
+        }
+
         self.next_candidate_record_index += 1;
-        (current.chunk_ref == chunk_ref).then_some(CandidateChunkWindow {
+        Some(CandidateChunkWindow {
             record_index,
             current,
             next,
@@ -244,6 +256,42 @@ fn write_resolved_chunk<W: Write>(
     chunk_ref: u64,
     resolved: &ResolvedChunkRef,
 ) -> Result<u64> {
+    let candidate_window = copy_state.next_candidate_window(chunk_ref);
+    let candidate_chunk = resolve_file_indirected_candidate_chunk(copy_state, candidate_window.as_ref())?;
+    let raw_chunk_bytes = match candidate_chunk.as_ref() {
+        Some(candidate_chunk) => candidate_chunk.raw_chunk_bytes.clone(),
+        None => read_verified_chunk_bytes(copy_state, resolved)?,
+    };
+    let transform_resolved = candidate_chunk
+        .as_ref()
+        .map_or(resolved, |candidate_chunk| &candidate_chunk.resolved);
+    let chunk_bytes = transform_chunk_bytes(
+        copy_state,
+        remaining,
+        transform_resolved,
+        &raw_chunk_bytes,
+        candidate_window.as_ref(),
+    )?;
+
+    let write_len = usize::try_from(remaining.min(u64::try_from(chunk_bytes.len())?))?;
+    copy_state
+        .output
+        .write_all(&chunk_bytes[..write_len])
+        .wrap_err_with(|| format!("Failed to write {}", copy_state.target_label))?;
+    copy_state.push_lz4_dict_bytes(&chunk_bytes[..write_len]);
+    Ok(remaining - u64::try_from(write_len)?)
+}
+
+#[derive(Debug, Clone)]
+struct CandidateResolvedChunk {
+    resolved: ResolvedChunkRef,
+    raw_chunk_bytes: Vec<u8>,
+}
+
+fn read_verified_chunk_bytes<W: Write>(
+    copy_state: &CopyState<'_, W>,
+    resolved: &ResolvedChunkRef,
+) -> Result<Vec<u8>> {
     let raw_chunk_bytes = read_bucket_chunk_bytes(
         copy_state.bucket_data_dir,
         resolved.bucket_segment_id,
@@ -260,23 +308,42 @@ fn write_resolved_chunk<W: Write>(
             resolved.bucket_id,
         );
     }
+    Ok(raw_chunk_bytes)
+}
 
-    let candidate_window = copy_state.next_candidate_window(chunk_ref);
-    let chunk_bytes = transform_chunk_bytes(
-        copy_state,
-        remaining,
+fn resolve_file_indirected_candidate_chunk<W: Write>(
+    copy_state: &CopyState<'_, W>,
+    candidate_window: Option<&CandidateChunkWindow>,
+) -> Result<Option<CandidateResolvedChunk>> {
+    let Some(candidate_window) = candidate_window else {
+        return Ok(None);
+    };
+    let Some(manifest) = copy_state.candidate_manifest.as_ref() else {
+        return Ok(None);
+    };
+    if manifest.source != CandidateChunkManifestSource::FileIndirection {
+        return Ok(None);
+    }
+
+    let resolved = match resolve_chunk_ref(
+        copy_state.chunk_index_dir,
+        copy_state.bucket_data_dir,
+        candidate_window.current.chunk_ref,
+    )? {
+        ChunkRefResolution::Data(resolved) => resolved,
+        ChunkRefResolution::Skip => {
+            bail!(
+                "FILE-indirected candidate chunk_ref 0x{:X} unexpectedly resolved to Skip for {}",
+                candidate_window.current.chunk_ref,
+                copy_state.source.render(),
+            )
+        }
+    };
+    let raw_chunk_bytes = read_verified_chunk_bytes(copy_state, &resolved)?;
+    Ok(Some(CandidateResolvedChunk {
         resolved,
-        &raw_chunk_bytes,
-        candidate_window.as_ref(),
-    )?;
-
-    let write_len = usize::try_from(remaining.min(u64::try_from(chunk_bytes.len())?))?;
-    copy_state
-        .output
-        .write_all(&chunk_bytes[..write_len])
-        .wrap_err_with(|| format!("Failed to write {}", copy_state.target_label))?;
-    copy_state.push_lz4_dict_bytes(&chunk_bytes[..write_len]);
-    Ok(remaining - u64::try_from(write_len)?)
+        raw_chunk_bytes,
+    }))
 }
 
 impl<W: Write> CopyState<'_, W> {
@@ -374,6 +441,13 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
     let Some(candidate_window) = candidate_window else {
         return Ok(None);
     };
+    if copy_state
+        .candidate_manifest
+        .as_ref()
+        .is_some_and(|manifest| manifest.source == CandidateChunkManifestSource::FileIndirection)
+    {
+        return Ok(None);
+    }
     if !is_vendor_prepared_chunk_family(resolved) {
         return Ok(None);
     }
@@ -866,6 +940,7 @@ mod tests {
     use crate::hyper::VirtualPath;
     use crate::hyper::index::ResolvedChunkRef;
     use crate::hyper::sqlite::CandidateChunkManifest;
+    use crate::hyper::sqlite::CandidateChunkManifestSource;
     use crate::hyper::sqlite::CandidateChunkRecord;
     use lz4_flex::block::compress;
     use lz4_flex::block::compress_prepend_size;
@@ -940,7 +1015,7 @@ mod tests {
             .expect("bucket file should be written");
 
         let source = VirtualPath::default()
-            .resolve("/photo/example.jpg")
+            .resolve("/docs/example.bin")
             .expect("path should resolve");
         let current = CandidateChunkRecord {
             md5: [0x11; 16],
@@ -970,6 +1045,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: Some(CandidateChunkManifest {
                 cand_id: 1,
+                source: CandidateChunkManifestSource::Direct,
                 records: vec![current, next],
             }),
             next_candidate_record_index: 0,
@@ -1026,7 +1102,7 @@ mod tests {
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
 
         let source = VirtualPath::default()
-            .resolve("/photo/example.jpg")
+            .resolve("/docs/example.bin")
             .expect("path should resolve");
         let jpegish = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
         let compressed = compress_prepend_size(&jpegish);
@@ -1210,6 +1286,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: Some(CandidateChunkManifest {
                 cand_id: 1,
+                source: CandidateChunkManifestSource::Direct,
                 records: vec![candidate_record.clone()],
             }),
             next_candidate_record_index: 0,
@@ -1279,6 +1356,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: Some(CandidateChunkManifest {
                 cand_id: 1,
+                source: CandidateChunkManifestSource::Direct,
                 records: vec![candidate_record.clone()],
             }),
             next_candidate_record_index: 0,
@@ -1355,6 +1433,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: Some(CandidateChunkManifest {
                 cand_id: 1,
+                source: CandidateChunkManifestSource::Direct,
                 records: vec![current.clone(), next.clone()],
             }),
             next_candidate_record_index: 0,
@@ -1370,6 +1449,147 @@ mod tests {
         assert_eq!(window.record_index, 0);
         assert_eq!(window.current, current);
         assert_eq!(window.next, Some(next));
+    }
+
+    #[test]
+    fn file_indirected_manifest_consumes_candidate_windows_sequentially() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let bucket_data_dir = temp_dir.path().join("bucket_data");
+        let chunk_index_dir = temp_dir.path().join("chunk_index");
+        std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
+        std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+
+        let source = VirtualPath::default()
+            .resolve("/docs/example.bin")
+            .expect("path should resolve");
+        let current = CandidateChunkRecord {
+            md5: [0x11; 16],
+            flags: 1,
+            logical_size: 0x100,
+            chunk_ref: 0x0102_0304,
+            next_logical_size: 0x200,
+            crc32: 0x1234_5678,
+        };
+        let next = CandidateChunkRecord {
+            md5: [0x22; 16],
+            flags: 1,
+            logical_size: 0x200,
+            chunk_ref: 0x0102_0321,
+            next_logical_size: 0,
+            crc32: 0x9ABC_DEF0,
+        };
+        let mut output = Vec::new();
+        let mut copy_state = CopyState {
+            chunk_index_dir: &chunk_index_dir,
+            bucket_data_dir: &bucket_data_dir,
+            source: &source,
+            initial_size: u64::from(current.logical_size + next.logical_size),
+            target_label: "memory buffer",
+            candidate_manifest: Some(CandidateChunkManifest {
+                cand_id: 1,
+                source: CandidateChunkManifestSource::FileIndirection,
+                records: vec![current.clone(), next.clone()],
+            }),
+            next_candidate_record_index: 0,
+            alternate_stream_plan: None,
+            lz4_dict: Vec::new(),
+            output: &mut output,
+        };
+
+        let first = copy_state
+            .next_candidate_window(0xDEAD_BEEF)
+            .expect("file-indirected manifest should use sequential first window");
+        let second = copy_state
+            .next_candidate_window(0xFEED_FACE)
+            .expect("file-indirected manifest should use sequential second window");
+
+        assert_eq!(first.record_index, 0);
+        assert_eq!(first.current, current);
+        assert_eq!(second.record_index, 1);
+        assert_eq!(second.current, next);
+    }
+
+    #[test]
+    fn file_indirected_manifest_uses_candidate_chunk_ref_bytes() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let bucket_data_dir = temp_dir.path().join("bucket_data");
+        let chunk_index_dir = temp_dir.path().join("chunk_index");
+        std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
+        std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+
+        let bucket_segment_dir = bucket_data_dir.join("0");
+        std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
+
+        let expected = b"hello from file indirection";
+        let candidate_raw = compress(expected);
+        std::fs::write(bucket_segment_dir.join("24.bucket"), &candidate_raw)
+            .expect("candidate bucket file should be written");
+        std::fs::write(bucket_segment_dir.join("99.bucket"), [0xAA, 0xBB, 0xCC, 0xDD])
+            .expect("primary bucket file should be written");
+
+        let mut bucket24_index = vec![0_u8; 28];
+        bucket24_index[0..4].copy_from_slice(&(u32::try_from(candidate_raw.len()).expect("len fits u32")).to_be_bytes());
+        bucket24_index[4..8].copy_from_slice(&0_u32.to_be_bytes());
+        bucket24_index[8..12].copy_from_slice(&(u32::try_from(expected.len()).expect("len fits u32")).to_be_bytes());
+        let candidate_checksum: [u8; 16] = Md5::digest(&candidate_raw).into();
+        bucket24_index[12..28].copy_from_slice(&candidate_checksum);
+        std::fs::write(bucket_segment_dir.join("24.index"), &bucket24_index)
+            .expect("candidate index file should be written");
+
+        let mut chunk_index_bytes = vec![0_u8; 29];
+        chunk_index_bytes[0..4].copy_from_slice(&24_u32.to_be_bytes());
+        chunk_index_bytes[4] = 0x01;
+        chunk_index_bytes[5..9].copy_from_slice(&0_u32.to_be_bytes());
+        std::fs::write(chunk_index_dir.join("0.idx"), &chunk_index_bytes)
+            .expect("chunk index shard should be written");
+
+        let source = VirtualPath::default()
+            .resolve("/docs/example.bin")
+            .expect("path should resolve");
+        let mut output = Vec::new();
+        let mut copy_state = CopyState {
+            chunk_index_dir: &chunk_index_dir,
+            bucket_data_dir: &bucket_data_dir,
+            source: &source,
+            initial_size: u64::try_from(expected.len()).expect("len fits u64"),
+            target_label: "memory buffer",
+            candidate_manifest: Some(CandidateChunkManifest {
+                cand_id: 1,
+                source: CandidateChunkManifestSource::FileIndirection,
+                records: vec![CandidateChunkRecord {
+                    md5: Md5::digest(expected).into(),
+                    flags: 1,
+                    logical_size: u32::try_from(expected.len()).expect("len fits u32"),
+                    chunk_ref: 0,
+                    next_logical_size: 0,
+                    crc32: 0,
+                }],
+            }),
+            next_candidate_record_index: 0,
+            alternate_stream_plan: None,
+            lz4_dict: Vec::new(),
+            output: &mut output,
+        };
+        let resolved = ResolvedChunkRef {
+            bucket_segment_id: 0,
+            bucket_id: 99,
+            flags: 0xC7,
+            version_id: None,
+            compression_type: None,
+            index_entry: BucketIndexEntry {
+                chunk_size: 4,
+                bucket_offset: 0,
+                original_size: 4,
+                checksum: Md5::digest([0xAA, 0xBB, 0xCC, 0xDD]).into(),
+                trailer: None,
+            },
+        };
+
+        let remaining = write_resolved_chunk(&mut copy_state, u64::try_from(expected.len()).expect("len fits u64"), 0xDEAD_BEEF, &resolved)
+            .expect("file-indirected manifest should read from its own candidate chunk refs");
+
+        assert_eq!(remaining, 0);
+        assert_eq!(output, expected);
     }
 
     #[test]
@@ -1498,6 +1718,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: Some(CandidateChunkManifest {
                 cand_id: 1,
+                source: CandidateChunkManifestSource::Direct,
                 records: vec![current.clone(), next.clone()],
             }),
             next_candidate_record_index: 0,
@@ -1606,6 +1827,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: Some(CandidateChunkManifest {
                 cand_id: 1,
+                source: CandidateChunkManifestSource::Direct,
                 records: vec![current.clone(), next.clone()],
             }),
             next_candidate_record_index: 0,
