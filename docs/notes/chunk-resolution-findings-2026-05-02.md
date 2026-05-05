@@ -1284,3 +1284,356 @@ Implication:
 - Ghidra should be treated as a static-analysis environment only for this effort,
 - future notes should not frame the Ghidra debugger as part of the active runtime plan, and
 - the next concrete task is to use the working `x64dbg-mcp` bridge to set the `0x005778C0`, `0x00576080`, and `0x0060D650` breakpoints and capture the live `cType` state for the failing `0x2A` sample.
+
+### 36. The live `compression_type` getter does dereference a pointer byte, but the first observed extract hits returned `0x00`
+
+The first successful x32dbg runtime pass reached the exact bucket-record and compression-type getter path during a real extract operation for the failing JPG.
+
+Validated runtime sequence:
+
+- the extract path hit `bucket_index_adapter_read_record` at `0x005778C0`, then `bucket_index_adapter_get_compression_type` at `0x00576080`, then `file_index_get_current_record_compression_type` at `0x0060D650`,
+- on the first observed getter hit, the outer caller object was `ESI = 0x062CD9A8` while the live getter object was `ECX = 0x04B376A8`,
+- single-stepping inside `0x0060D650` confirmed the concrete access pattern:
+	- load and test `DWORD [ECX + 0x8C]`,
+	- load `DWORD [ECX + 0xB0]`,
+	- then execute `movzx eax, byte ptr [eax]`,
+- on that first getter hit, `[ECX + 0x8C]` resolved to `0x011B0000`, `[ECX + 0xB0]` resolved to `0x011B0029`, and `BYTE[[ECX + 0xB0]]` was `0x00`,
+- on the next observed getter hit for the same extract flow, the live values changed to `[ECX + 0x8C] = 0x001C0000` and `[ECX + 0xB0] = 0x001C0029`, but the dereferenced byte was still `0x00`, and
+- the outer object at `ESI + 0x8C/+0xB0` did not hold the live metadata for these hits, which confirms the getter is operating on a nested/current-record sub-structure rather than the top-level adapter object directly.
+
+Implication:
+
+- the vendor getter behavior is now runtime-confirmed rather than only statically inferred,
+- at least the first two observed getter invocations in the failing extract path do not produce a nonzero `cType`, and
+- the remaining runtime question is no longer whether the getter dereferences a pointer byte; it is where and when a later record, if any, installs a nonzero byte into that nested metadata object.
+
+### 37. The live metadata block is reset by `FUN_0056ad00` before later record-specific state is installed
+
+After confirming the getter behavior, the next runtime pass switched from code breakpoints to hardware write watchpoints on the live getter object's `+0x8C` and `+0xB0` fields.
+
+Validated runtime and static correlation:
+
+- hardware write watchpoints on `0x04B37734` and `0x04B37758` fired inside `0x0056AD4F`, with the live base register `ECX = EBX = 0x04B37728`, which is exactly `0x0C` before the watched `+0x8C` field and `0x30` before the watched `+0xB0` field,
+- Ghidra analysis identifies that code as part of `FUN_0056ad00`, a helper already known to clear a contiguous metadata block rooted at `param_1`,
+- the decompile for `FUN_0056ad00` shows `param_1[4]` through `param_1[0xe]` zeroed immediately, followed by `param_1[3] = 0`,
+- live single-stepping corroborated that layout: the helper zeroed the watched region and explicitly executed `mov dword ptr [ecx+0x0C], 0x00`, which maps to the getter object's `+0x8C` field,
+- additional watchpoint activity also surfaced a second reset-side site at `0x00569CDE`, reinforcing that this current-record metadata block has multiple lifecycle/reset helpers, and
+- a caller chain observed at one runtime stop was `0x0056AD4F <- 0x0056B08B <- 0x0057682C <- 0x00527EC7 <- 0x0052875C <- 0x00587579 <- 0x00522162`.
+
+Implication:
+
+- the runtime trace now positively confirms that `FUN_0056ad00` is not just adjacent constructor noise; it actively clears the same metadata block later consumed by `file_index_get_current_record_compression_type`,
+- the unresolved writer problem is narrower: we now need the later repopulation site for `+0xB0`, not the reset path, and
+- the best next runtime slice is to watch only the `+0xB0` field after the reset helper returns, or to instrument the caller chain above `FUN_0056ad00` so the first nonzero post-reset installation can be caught without repeatedly stopping on clears.
+
+### 38. The failing JPG copy path does not hit the vendor's optional decompressor branch at all
+
+After the noisy `+0xB0` reset watchpoints were removed, the next runtime pass moved one level higher and instrumented the only recovered decompressor edge in the vendor binary:
+
+- `process_chunk_chain_with_optional_decompress` at `0x004EB720` is the recovered worker that appends per-node bytes into the output string,
+- Ghidra confirms the sole recovered xref into `decompress_chunk_by_mode` (`0x005B57A0`) is the unconditional call at `0x004EB741`,
+- the worker only reaches that call when the current node's `node[5]` field is nonzero,
+- the same worker bypasses the optional decompressor when `node[7]` is nonzero, and otherwise still appends node bytes directly into the output buffer before the optional decompression decision,
+- live breakpoints were armed at both `0x004EB741` and `0x005B57A0`, and
+- a full vendor copy-out of `/mariabackups/historian/Phillips/Items/00/00000PORTRAIT_00000_BURST20190427213248464(rev 0).jpg` completed without pausing on either breakpoint.
+
+Implication:
+
+- for this failing `0x2A` JPG, the vendor EXE's successful copy path does not appear to use the recovered optional `decompress_chunk_by_mode` branch at all,
+- therefore the unreadable Rust output is not currently explained by simply missing the vendor's ordinary raw-LZ4/zlib dispatch call, and
+- the highest-value next target is now earlier in the shared restore-read path, especially `virtual_file_restore_fill_chunk_chain`, where the per-node payload slices and node fields are produced before `process_chunk_chain_with_optional_decompress` decides whether to call the optional decompressor.
+
+### 39. The vendor producer already returns the logical first-chunk length before the optional decompressor gate
+
+The next runtime pass moved the breakpoint from the decompressor branch to the producer side of `virtual_file_restore_fill_chunk_chain`.
+
+Validated runtime state at the correct post-call site `0x00522162` immediately after `call pool_restore_read_bucket_chunk` (`0x0052215D`):
+
+- `EAX = 0x00001E83` and `EDX = 0x00000000`, so `pool_restore_read_bucket_chunk` returned `0x1E83` bytes for the first observed chunk,
+- `0x1E83` is decimal `7811`, which matches the earlier Rust-side manifest/logical size already observed for the failing JPG's first chunk,
+- the out-parameter storage consumed by the node-construction block at `0x005221C8..0x0052221C` resolved to:
+	- `[esp+0x64] = 0x00000000` -> stored into node `+0x10`,
+	- `[esp+0x68] = 0x00000000` -> low byte stored into node `+0x14`,
+	- `[esp+0x6C] = 0x00001E83` -> stored into node `+0x18`, and
+	- `[esp+0x3B] = 0x00` -> stored into node `+0x1C`,
+- this means the produced node for the first observed chunk had:
+	- `node[5] = 0`,
+	- `node[6] = 0x1E83`, and
+	- `node[7] = 0`, and
+- the node-creation block then copied those values verbatim into the list node before `process_chunk_chain_with_optional_decompress` ever examined it.
+
+Implication:
+
+- the vendor pipeline is already producing a logical-length `7811` chunk for the first failing JPG node before the optional decompressor branch is reached,
+- this aligns with the earlier negative breakpoint result: `node[5] = 0` means the worker will not call `decompress_chunk_by_mode`, and `node[7] = 0` means it is also not taking the sparse/direct-read skip branch,
+- therefore the behavior gap with the Rust extractor is now concentrated below the worker, inside `pool_restore_read_bucket_chunk` and/or its callees such as `pool_restore_prepare_bucket_entry`, rather than in the later `process_chunk_chain_with_optional_decompress` logic.
+
+### 40. The producer-side output buffer already contains decoded JPEG bytes for the first failing chunk
+
+After locating the correct post-return breakpoint at `0x00522162`, the next runtime pass recovered the producer destination buffer pointer from the live frame and inspected the bytes directly.
+
+Validated runtime state:
+
+- at the producer breakpoint, the current-frame slot corresponding to the original destination-buffer argument resolved to `0x00F5F140`,
+- reading that buffer immediately at the breakpoint returned:
+	- `FF D8 FF E0 00 10 4A 46 49 46 00 01 02 01 00 48 ...`, and
+	- the extended read continued with normal JPEG/Exif structure (`JFIF`, then `Exif`, then TIFF header bytes),
+- this observation was taken before `process_chunk_chain_with_optional_decompress` resumed past the node-construction block, and
+- the same stop also showed `node[5] = 0`, `node[6] = 0x1E83`, and `node[7] = 0` for the node being built.
+
+Implication:
+
+- the vendor pipeline has already transformed the first failing JPG chunk into decoded JPEG bytes inside or below `pool_restore_read_bucket_chunk`,
+- the later worker is simply handed already-correct bytes plus an expected logical length, so the missing Rust behavior is definitely upstream of `process_chunk_chain_with_optional_decompress`, and
+- the next reverse-engineering target should stay inside `pool_restore_read_bucket_chunk` and `pool_restore_prepare_bucket_entry`, with special attention to the branch that can turn the failing backup's raw on-disk `7180`-byte chunk into a logical `7811`-byte JPEG prefix while still leaving `cType = 0` at the node layer.
+
+### 41. The failing JPG takes a special `0x10` prepared-entry path with live metadata that does not match the current Rust tuple
+
+The next runtime pass moved one level deeper, to `0x005878A2`, immediately after `pool_restore_prepare_bucket_entry` returns inside `pool_restore_read_bucket_chunk`.
+
+Validated runtime state at that stop:
+
+- `CIP = 0x005878A2`, with call stack `0x005878A2 -> 0x00522162`, which confirms the pause was on the inner bucket-read frame feeding the already-observed outer producer stop,
+- the prepared-entry local block at `EBP-0x44 .. EBP-0x30` contained:
+	- `[EBP-0x3C] = 0x01BD6984`,
+	- `[EBP-0x38] = 0x00001CFA`,
+	- `[EBP-0x34] = 0x066E1260`, and
+	- `[EBP-0x30] = 0x00000010`,
+- stepping the post-prepare block to `0x005878C0` showed `EAX = 0x1CFA`, `EDX = 0x01BD6984`, `EDI = 0x00F5EF1C`, and `ZF = 1`, so the `cmp [EBP-0x30], 0x10` test was true and the code was about to write `0x1CFA` through the caller out-pointer,
+- executing that `mov [EDI], EAX` changed the caller-side slot at `0x00F5EF1C` from `0x00001E83` to `0x00001CFA`, proving that this inner helper is actively propagating a prepared-entry size of `7418` bytes before the later outer producer state shows the logical `7811`-byte result,
+- the same special branch then jumped through the shared `0x0058794A` path rather than the ordinary non-`0x10` branch, and
+- the side-buffer pointer at `[EBP-0x34] = 0x066E1260` referenced 16 bytes of nontrivial data (`66 7B 9E FF 8F 9B 30 0A 64 B9 0A 40 7A A1 75 ED ...`), consistent with the branch's use of a dedicated 16-byte auxiliary buffer.
+
+Implication:
+
+- the failing JPG is not merely missing a later decompressor call; it is taking a distinct prepared-entry path keyed by a live `0x10` type/size marker inside `pool_restore_read_bucket_chunk`,
+- the vendor's inner metadata for this chunk currently points to a size/offset-like tuple that does not match the Rust-side resolved `(bucket_off, chunk_size)` tuple previously recorded for the same failing sample, and
+- the most likely root cause has narrowed further: either the Rust parser is resolving the wrong bucket-entry tuple for this `0x2A` family, or the vendor's special `0x10` path derives the effective read offset/length from metadata that the Rust side is not yet modeling.
+
+### 42. The special `0x10` branch side buffer matches bytes already present in the candidate-chunk manifest
+
+The next repo-side comparison linked the vendor's live `0x10` branch buffer to data the Rust code already parses from SQLite candidate manifests.
+
+Validated correlation:
+
+- the live side-buffer pointer at `[EBP-0x34] = 0x066E1260` held the 16-byte sequence:
+	- `66 7B 9E FF 8F 9B 30 0A 64 B9 0A 40 7A A1 75 ED`,
+- the existing test fixture in `src/hyper/sqlite.rs` already contains those exact 16 bytes inside a candidate manifest record whose neighboring fields are:
+	- first record `logical_size = 0x1E83`,
+	- first record `next_logical_size = 0x1CFA`, and
+	- first record `crc32 = 0xE5E64E4A`,
+- that same fixture also asserts the second manifest record `logical_size = 0x1CFA`, which exactly matches the prepared-entry size written through by the vendor at `0x005878C0`, and
+- this means the vendor's special `0x10` bucket-read path is not operating on mysterious ad hoc data; it is consuming per-chunk auxiliary bytes that are already represented in the candidate-chunk manifest model on the Rust side.
+
+Implication:
+
+- the current Rust extractor is almost certainly leaving relevant manifest-linked metadata unused for this `0x2A` family,
+- the failing JPG gap is now best framed as a manifest-to-bucket materialization problem rather than a generic missing decompressor problem, and
+- the highest-value next implementation target is the code that combines `ResolvedChunkRef` with candidate-manifest records during extraction, especially for `flags=0x2A` chunks where the live vendor path is clearly consulting manifest-derived auxiliary bytes before producing the final JPEG chunk buffer.
+
+### 43. The vendor `0x10` prepared-entry struct advances contiguously across the failing chunk chain
+
+Two consecutive live x32dbg stops inside `pool_restore_read_bucket_chunk` were dumped from the prepared-entry stack region.
+
+Validated values on the first observed chunk:
+
+- prepared size: `0x1CFA`
+- prepared offset: `0x01BD6984`
+- duplicate prepared size slot: `0x1CFA`
+- side-buffer pointer: `0x066E1260`
+- marker: `0x10`
+
+Validated values on the immediately following chunk:
+
+- prepared size: `0x1CE7`
+- prepared offset: `0x01BD867E`
+- duplicate prepared size slot: `0x1CE7`
+- side-buffer pointer: `0x066E1198`
+- marker: `0x10`
+
+The prepared offset delta was:
+
+- `0x01BD867E - 0x01BD6984 = 0x1CFA`
+
+which exactly matches the previous prepared size.
+
+Implication:
+
+- the vendor `0x10` path is walking a contiguous prepared-byte stream rather than resolving each chunk independently from the raw `layout_d` tuple,
+- the Rust parser needs a way to represent this prepared-stream view separately from the currently exposed raw bucket tuple, and
+- the remaining unknown is the source of the first prepared-stream location and the final transform from prepared bytes to the current logical bytes.
+
+### 44. A concrete prepared stream for the failing chain lives in `Pool/0/12/1112.bucket`
+
+The vendor reader object's live strings exposed `J:/nas-ds418j_1.hbk/Pool/0/12/1112.bucket` as an active path candidate.
+
+Reading `7418` bytes from that bucket at the live prepared offset `0x01BD6984` produced an MD5 of:
+
+- `66 7B 9E FF 8F 9B 30 0A 64 B9 0A 40 7A A1 75 ED`
+
+That MD5 exactly matches candidate record 1 (the adjacent manifest record), not candidate record 0.
+
+Implication:
+
+- the special `0x10` path does reach a stable prepared-byte stream in another bucket,
+- the prepared stream bytes line up with the adjacent manifest record's MD5 and length,
+- and the remaining extraction gap is now downstream of locating the prepared bytes themselves.
+
+### 45. The confirmed prepared stream still does not decode through the currently probed LZ4-family variants
+
+After identifying `Pool/0/12/1112.bucket` as the prepared-byte source for the failing chain, the existing probe surface was rerun against those exact prepared bytes.
+
+Validated negative results on the `7418`-byte prepared slice at `0x01BD6984`:
+
+- raw LZ4 block decode to logical size `7811` did not succeed,
+- size-prefixed / skip-based LZ4-family probes still produced no current-record MD5 hit,
+- the existing remap probes layered over that adjacent prepared stream still produced no current-record MD5 hit, and
+- only unrelated Brotli false positives (zero-length decodes) appeared in the current probe output.
+
+Implication:
+
+- the blocker is no longer locating the prepared bytes for the failing `0x2A` path,
+- the remaining unknown is the exact transform from the adjacent prepared stream into the current logical chunk, and
+- extraction is still blocked on that final materialization rule even though the upstream prepared-stream source is now identified.
+
+### 46. The failing `0x2A` chain also exists as a contiguous logical-byte stream starting at `0x01BD4B01` in `Pool/0/12/1112.bucket`
+
+The prepared-offset observations were pushed one step backward by testing the live base candidate `0x01BD4B01` directly against `Pool/0/12/1112.bucket`.
+
+Validated results:
+
+- reading `7811` bytes at `0x01BD4B01` produced MD5 `43 1E 19 AE 33 4A F0 13 76 C9 12 66 48 FF 95 BE`, which exactly matches candidate record 0,
+- those same `7811` bytes begin with a normal JPEG/JFIF header:
+	- `FF D8 FF E0 00 10 4A 46 49 46 00 01 02 01 00 48 ...`,
+- reading `7418` bytes at `0x01BD6984` produced candidate record 1's MD5 exactly,
+- reading `7399` bytes at `0x01BD867E` produced candidate record 2's MD5 exactly, and
+- reading `7595` bytes at `0x01BDA365` produced candidate record 3's MD5 exactly.
+
+Those offsets are exactly:
+
+- `0x01BD4B01 + 0x00000000`
+- `0x01BD4B01 + 0x00001E83`
+- `0x01BD4B01 + 0x00001E83 + 0x00001CFA`
+- `0x01BD4B01 + 0x00001E83 + 0x00001CFA + 0x00001CE7`
+
+where each step advances by the cumulative logical sizes from the candidate manifest.
+
+Implication:
+
+- the alternate `Pool/0/12/1112.bucket` stream is not merely a prepared neighbor slice for the next chunk,
+- it contains the actual logical output bytes for the failing chain in manifest order,
+- and the remaining missing behavior is now the mapping from the raw `layout_d`/`0x10` path onto this alternate logical-byte stream, not a decompressor transform on the bytes once the stream is found.
+
+### 47. `Pool/0/12/1112.index` contains ordinary 32-byte bucket records for the same logical stream
+
+The corresponding `Pool/0/12/1112.index` file was then searched for the inferred stream base and the first candidate MD5s.
+
+Validated hits:
+
+- `0x01BD4B01` appears in `1112.index` at offset `0x1BFE4`,
+- candidate record 0's MD5 appears at `0x1BFEC`,
+- candidate record 1's MD5 appears at `0x1C00C`, and
+- the surrounding bytes form ordinary 32-byte bucket records of the now-familiar shape:
+
+```text
+00 00 1E 83 01 BD 4B 01 00 00 1E 83 43 1E 19 AE 33 4A F0 13 76 C9 12 66 48 FF 95 BE 37 74 8F 4D
+00 00 1C FA 01 BD 69 84 00 00 1C FA 66 7B 9E FF 8F 9B 30 0A 64 B9 0A 40 7A A1 75 ED ...
+```
+
+This is structurally the same `32`-byte bucket-record family already validated elsewhere:
+
+- `chunk_size`
+- `bucket_offset`
+- `original_size`
+- `stored-byte MD5`
+- trailing `u32` trailer
+
+Implication:
+
+- the alternate logical stream is already indexed in a normal bucket/index pair rather than being materialized only in RAM,
+- the vendor `0x10` path is therefore most likely selecting an alternate bucket-record chain rather than decoding a custom byte transform over the raw `1/20` bytes, and
+- the remaining structural gap is how the official tool derives the alternate `12/1112` bucket identity and starting record/base offset from the original failing `0x2A` metadata path.
+
+### 48. The `0x10` branch marker is separate from the file-index compression type getter
+
+Further static tracing around `virtual_file_restore_fill_chunk_chain -> pool_restore_read_bucket_chunk -> pool_restore_prepare_bucket_entry` clarified that two different metadata channels are in play:
+
+- `pool_restore_prepare_bucket_entry` does three separate things:
+	- initializes the bucket reader,
+	- asks `bucket_index_adapter_read_record` to parse the current bucket-index record into a local output structure, and
+	- independently fetches `version_id` and `compression_type` through `bucket_index_adapter_get_version_id` / `bucket_index_adapter_get_compression_type`.
+- `bucket_index_adapter_get_compression_type` delegates to `file_index_get_current_record_compression_type`.
+- `file_index_get_current_record_compression_type` reads the current record's compression byte from the file-index layer (`*(byte **)(param + 0xb0)` when the current-record cache is active).
+
+That is distinct from the branch in `pool_restore_read_bucket_chunk`:
+
+- after `bucket_index_adapter_read_record` fills the local bucket-entry structure, the restore path checks a parsed field in that structure for `== 0x10`,
+- the live caller still receives the ordinary file-index `compression_type` separately through the out-parameter path, and
+- the previously observed live `cType == 0` therefore does not contradict the simultaneous `0x10` special-case path.
+
+Implication:
+
+- the `0x10` selector is not the generic compression-type field,
+- it is bucket-record-local metadata produced by the bucket-index record parser, and
+- the missing alternate-chain lookup rule must be expressed in or reachable from that parsed bucket-entry structure rather than in the generic file-index compression getter.
+
+### 49. The owning parser boundary for the special bucket-entry fields is `FUN_00577120` / `FUN_005771a2`
+
+The static call path inside `bucket_index_adapter_read_record` now resolves cleanly:
+
+- `bucket_index_record_size_by_version` chooses the raw record width,
+- `file_index_prepare_read_record` / `file_index_read_prepared_record_bytes` read the raw bytes for the current bucket-index record, and
+- `FUN_00577120` parses those raw bytes into the output structure later consumed by `pool_restore_read_bucket_chunk`.
+
+For version `1` records, the decompiler is clear enough to show the simple baseline layout:
+
+- parsed write length goes to output field `0`,
+- parsed bucket offset goes to output field `1`,
+- original size is mirrored from write length into output field `2`, and
+- the special marker field later tested in `pool_restore_read_bucket_chunk` is explicitly zeroed.
+
+For versions `2+`, `FUN_00577120` delegates to the larger shared parser `FUN_005771a2`, which owns the modern record families and the extra fields that feed the `0x10` branch.
+
+Implication:
+
+- the right place to recover the mapping from the raw `1/20` path to the alternate `12/1112` chain is no longer `pool_restore_read_bucket_chunk` itself,
+- it is the version `2+` bucket-record parser and any helper callbacks it invokes while populating the bucket-entry structure,
+- and future probing should target which parsed field corresponds to the in-memory side buffer / alternate-chain selector rather than treating `0x10` as a decompressor mode.
+
+### 50. The modern bucket-record parser invokes string-building helpers, not byte transforms
+
+A second pass over the version `2+` parser helpers substantially changed the likely interpretation of the special path.
+
+Static results:
+
+- `FUN_0051c2b0` is a formatting helper that converts a 64-bit integer into a decimal string via `std::ostream::_M_insert<long_long>`,
+- `FUN_0052b940` builds a string result from fields inside a helper object and may append the literal suffix `"_dup"`,
+- `FUN_005279a0` is a thin wrapper around another helper and is used by `FUN_0052b940` to obtain a string-like value from the object field at offset `+0x28`, and
+- `FUN_00529650` is just destructor/cleanup glue for the same helper object family.
+
+Crucially, none of those helpers look like compression, checksumming, or byte-materialization code. They are all in the territory of string/object-key construction.
+
+Implication:
+
+- the modern record family appears to carry metadata that is transformed into lookup strings or identifiers,
+- the `0x10` path is increasingly likely to mean "resolve another resource/key/path" rather than "run another decompressor", and
+- the alternate `12/1112` chain may be selected through metadata-derived naming rather than through raw bucket-byte reinterpretation.
+
+### 51. One parser helper normalizes path prefixes before returning a final string
+
+`FUN_005c7000`, which is called by `FUN_0052b940`, gives the strongest concrete hint yet about the lookup style.
+
+Observed behavior from the decompile:
+
+- it takes two string-like inputs,
+- trims the third input back to the last non-`'/'` character and then appends a trailing slash,
+- compares that normalized prefix against the start of the second input,
+- and, if they match, returns the remainder of the second input after that prefix; otherwise it returns an empty string.
+
+That is path-prefix stripping / relative-path derivation behavior, not chunk decoding.
+
+Implication:
+
+- the special parser path is very likely assembling and normalizing path-like metadata,
+- the side buffer / alternate-chain selector may be keyed by a relative path, duplicated name, or other derived identifier,
+- and the next productive RE step is to identify the helper object fields at offsets like `+0x28`, `+0x34`, `+0x48`, `+0x4c`, and `+0x61` inside `FUN_0052b940`, since those fields now look like parts of the alternate lookup key.

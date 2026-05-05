@@ -1,0 +1,1 @@
+Get-Process teamy-hyper-backup-explorer | Stop-Process

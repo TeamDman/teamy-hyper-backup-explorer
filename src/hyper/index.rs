@@ -1460,6 +1460,66 @@ mod tests {
     }
 
     #[test]
+    fn resolves_aux_second_level_layout_d_live_0x2a_sample_to_current_record_tuple() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let chunk_index_dir = temp_dir.path().join("chunk_index");
+        let bucket_data_dir = temp_dir.path().join("bucket_data");
+        let bucket_segment1_dir = bucket_data_dir.join("1");
+        std::fs::create_dir_all(&chunk_index_dir).expect("chunk_index dir should create");
+        std::fs::create_dir_all(&bucket_segment1_dir).expect("bucket segment 1 should create");
+
+        let mut first_level = [0_u8; 29];
+        first_level[0] = 0x01;
+        first_level[5..9].copy_from_slice(&64_u32.to_be_bytes());
+        let second_level = [
+            0x00, 0x00, 0x00, 0x01, 0x08, 0xB2, 0x38, 0xEB, 0x00, 0x00, 0x00, 0x14, 0x2A,
+            0x00, 0x01, 0xD5, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ];
+        let mut chunk_index_bytes = vec![0_u8; 64 + second_level.len()];
+        chunk_index_bytes[..first_level.len()].copy_from_slice(&first_level);
+        chunk_index_bytes[64..(64 + second_level.len())].copy_from_slice(&second_level);
+        std::fs::write(chunk_index_dir.join("0.idx"), chunk_index_bytes)
+            .expect("chunk index shard should write");
+
+        let live_record = [
+            0x00, 0x00, 0x1C, 0x0C, 0x01, 0xDB, 0x7F, 0xEF, 0x00, 0x00, 0x1C, 0x0C, 0xC6,
+            0x81, 0xA4, 0xB4, 0xA0, 0x27, 0xA9, 0x76, 0x8F, 0x18, 0xA3, 0xCA, 0x2D, 0x17,
+            0x8F, 0xF6, 0x51, 0x24, 0xB9, 0x1D,
+        ];
+        let mut bucket_index_bytes = vec![0_u8; 0x1D520 + live_record.len()];
+        bucket_index_bytes[0x1D520..(0x1D520 + live_record.len())].copy_from_slice(&live_record);
+        std::fs::write(bucket_segment1_dir.join("20.index"), bucket_index_bytes)
+            .expect("bucket index should write");
+
+        let bucket_len = 0x01DB7FEF_u64 + 0x1C0C_u64;
+        let bucket_file = std::fs::File::create(bucket_segment1_dir.join("20.bucket"))
+            .expect("bucket file should create");
+        bucket_file
+            .set_len(bucket_len)
+            .expect("bucket file should be extended to fit current tuple");
+
+        let resolved = resolve_chunk_ref(&chunk_index_dir, &bucket_data_dir, 0)
+            .expect("chunk ref should resolve from live layout_d 0x2A sample");
+        let ChunkRefResolution::Data(resolved) = resolved else {
+            panic!("chunk ref should produce data");
+        };
+
+        assert_eq!(resolved.bucket_segment_id, 1);
+        assert_eq!(resolved.bucket_id, 20);
+        assert_eq!(resolved.flags, 0x2A);
+        assert_eq!(resolved.index_entry.chunk_size, 0x1C0C);
+        assert_eq!(resolved.index_entry.bucket_offset, 0x01DB7FEF);
+        assert_eq!(resolved.index_entry.original_size, 0x1C0C);
+        assert_eq!(resolved.index_entry.trailer, Some(0x5124_B91D));
+
+        // The current Rust parser still resolves the raw record tuple, not the vendor's later
+        // prepared-chunk values observed at runtime (`0x1CFA`, `0x01BD6984`).
+        assert_ne!(resolved.index_entry.chunk_size, 0x1CFA);
+        assert_ne!(resolved.index_entry.bucket_offset, 0x01BD6984);
+    }
+
+    #[test]
     fn parses_aux_second_level_layout_d_live_0x6a_sample() {
         let raw = [
             0x00, 0x00, 0x00, 0x01, 0x5A, 0x37, 0xB6, 0x1C, 0x00, 0x00, 0x00, 0x18, 0x6A, 0x00,

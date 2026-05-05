@@ -126,14 +126,14 @@ function Get-NonTracyTestFeatureArgs {
 	return @()
 }
 
-function Stop-TeamyStudioProcessIfRunning {
-	$running = Get-Process -Name 'teamy-studio' -ErrorAction SilentlyContinue
+function Stop-TeamyProcessIfRunning {
+	$running = Get-Process -Name 'teamy-hyper-backup-explorer' -ErrorAction SilentlyContinue
 	if ($null -eq $running) {
 		return
 	}
 
-	Write-Host -ForegroundColor DarkYellow 'Stopping running teamy-studio.exe so build outputs can be replaced...'
-	taskkill /F /IM teamy-studio.exe | Out-Null
+	Write-Host -ForegroundColor DarkYellow 'Stopping running teamy-hyper-backup-explorer.exe so build outputs can be replaced...'
+	taskkill /F /IM teamy-hyper-backup-explorer.exe | Out-Null
 }
 
 Invoke-Step -Label "format check" -Action {
@@ -146,7 +146,7 @@ Invoke-Step -Label "clippy lint check" -Action {
 }
 
 Invoke-Step -Label "build (all features)" -Action {
-	Stop-TeamyStudioProcessIfRunning
+	Stop-TeamyProcessIfRunning
 	if ($VerboseBuild) {
 		Write-BuildNetworkDiagnostics
 		Write-CargoSourceDiagnostics
@@ -157,7 +157,7 @@ Invoke-Step -Label "build (all features)" -Action {
 }
 
 Invoke-Step -Label "tests" -Action {
-	Stop-TeamyStudioProcessIfRunning
+	Stop-TeamyProcessIfRunning
 	$featuresArg = Get-NonTracyTestFeatureArgs -Full:$Full
 	if ($VerboseBuild) {
 		$testArguments = @("test") + $featuresArg + @("--locked")
@@ -172,7 +172,7 @@ Invoke-Step -Label "tracey status" -Action {
 }
 
 Invoke-Step -Label "build (default features)" -Action {
-	Stop-TeamyStudioProcessIfRunning
+	Stop-TeamyProcessIfRunning
 	if ($VerboseBuild) {
 		Write-BuildNetworkDiagnostics
 		Write-CargoSourceDiagnostics

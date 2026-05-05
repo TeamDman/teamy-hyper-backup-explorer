@@ -91,7 +91,9 @@ Local validation completed on 2026-05-03:
 - the VS Code MCP configuration now points `x64dbg-mcp` at `G:\Programming\debugger\x64dbgmcp\src\x64dbg.py serve`,
 - the `x64dbg-mcp` tool surface is live in the current workspace,
 - `x32dbg` has successfully launched `HyperBackupExplorer.exe` through the MCP bridge, and
-- register and thread inspection through the MCP bridge already works against the live target.
+- register and thread inspection through the MCP bridge already works against the live target,
+- a real attach-to-running-process workflow now works reliably enough for live extract observation, and
+- the first runtime pass has already reached `0x005778C0`, `0x00576080`, and `0x0060D650` during the failing JPG extract path.
 
 ## Facts Confirmed So Far
 
@@ -373,6 +375,13 @@ Tooling boundary for this slice:
 - use `x32dbg` for all live execution, breakpoints, watchpoints, and process-state inspection, and
 - use `x64dbgmcp` as the MCP bridge that drives `x32dbg` when we want scripted debugger interaction.
 
+Latest runtime facts from the first successful extract pass:
+
+- the getter path was hit live in this order: `0x005778C0 -> 0x00576080 -> 0x0060D650`,
+- single-step execution inside `0x0060D650` confirmed the vendor still does `DWORD [ECX+0x8C]`, then `DWORD [ECX+0xB0]`, then `BYTE[[ECX+0xB0]]`,
+- the first two observed getter hits in the failing JPG extract both produced a dereferenced byte value of `0x00`, and
+- hardware write watchpoints later showed that `FUN_0056ad00` actively clears the same metadata block before later state is installed.
+
 Preferred local tool:
 
 - `G:\Programming\debugger\snapshot_2026-04-20_19-04\release\x32\x32dbg.exe`
@@ -405,6 +414,14 @@ Concrete runtime objective:
 4. set hardware write breakpoints on `ECX + 0x8C` and `ECX + 0xB0`, and
 5. identify the first instruction and call stack that populate those fields for the failing sample.
 
+Refined next runtime objective after the first live pass:
+
+1. treat `FUN_0056ad00` and the `0x00569CDE` reset-side site as known metadata reset paths rather than the final answer,
+2. do not stop broad-brush on every getter hit unless the dereferenced byte changes from `0x00`,
+3. prefer a write watchpoint only on the live `+0xB0` field after reset, or a breakpoint higher in the `0x56B08B -> 0x57682C -> 0x527EC7 -> 0x52875C -> 0x587579` chain,
+4. catch the first post-reset nonzero installation into `+0xB0`, if it exists for this failing file, and
+5. only then map that producer back into Rust-side metadata extraction.
+
 Exit criteria for this slice:
 
 - we know the actual runtime `cType` byte for the failing `0x2A` sample, or
@@ -416,4 +433,5 @@ Why this slice now comes first:
 - the x32dbg distribution is now locally available,
 - the dedicated local x64dbg MCP bridge is now built, installed, and already attached to a live `HyperBackupExplorer.exe` session,
 - Ghidra is no longer part of the live-debugger decision tree for this effort,
+- the first real runtime pass has already confirmed both the getter access pattern and the reset helper for the same metadata block,
 - and getting the runtime write site is the shortest path from current uncertainty to a Rust-side fix that stops guessing from coarse descriptor flags.

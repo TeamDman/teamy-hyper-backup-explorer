@@ -8,6 +8,8 @@ use snap::raw::Decoder as SnappyDecoder;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::path::Path;
+use std::path::PathBuf;
 use teamy_hyper_backup_explorer::hyper::archive::BackupArchive;
 use teamy_hyper_backup_explorer::hyper::index::ChunkRefResolution;
 use teamy_hyper_backup_explorer::hyper::index::explain_chunk_ref_resolution;
@@ -16,6 +18,7 @@ use teamy_hyper_backup_explorer::hyper::index::read_file_chunk_record;
 use teamy_hyper_backup_explorer::hyper::index::read_virtual_file_record;
 use teamy_hyper_backup_explorer::hyper::index::resolve_aux_chunk_ref;
 use teamy_hyper_backup_explorer::hyper::index::resolve_chunk_ref;
+use teamy_hyper_backup_explorer::hyper::sqlite::CandidateChunkManifest;
 use teamy_hyper_backup_explorer::hyper::sqlite::load_candidate_chunk_manifest;
 use teamy_hyper_backup_explorer::hyper::vfs::VirtualPath;
 
@@ -137,6 +140,153 @@ fn read_bucket_window_bytes(
     let mut bytes = vec![0_u8; len];
     file.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+const INDEX_RECORD_SIZE: usize = 32;
+
+fn collect_index_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "index") {
+                files.push(path);
+            }
+        }
+    }
+
+    files.sort();
+    Ok(files)
+}
+
+fn aligned_record_md5_offsets(bytes: &[u8], expected_md5: &[u8; 16]) -> Vec<usize> {
+    let mut hits = Vec::new();
+    for record_offset in (0..bytes.len()).step_by(INDEX_RECORD_SIZE) {
+        if record_md5_at(bytes, record_offset) == Some(expected_md5.as_slice()) {
+            hits.push(record_offset);
+        }
+    }
+    hits
+}
+
+fn record_md5_at(bytes: &[u8], record_offset: usize) -> Option<&[u8]> {
+    bytes.get(record_offset + 12..record_offset + 28)
+}
+
+fn record_size_at(bytes: &[u8], record_offset: usize) -> Option<u32> {
+    bytes.get(record_offset..record_offset + 4)
+        .map(|size| u32::from_be_bytes(size.try_into().expect("4-byte slice")))
+}
+
+fn record_original_size_at(bytes: &[u8], record_offset: usize) -> Option<u32> {
+    bytes.get(record_offset + 8..record_offset + 12)
+        .map(|size| u32::from_be_bytes(size.try_into().expect("4-byte slice")))
+}
+
+fn find_adjacent_candidate_pair_offsets(
+    bytes: &[u8],
+    current_size: u32,
+    current_md5: &[u8; 16],
+    next_size: u32,
+    next_md5: &[u8; 16],
+) -> Vec<usize> {
+    if bytes.len() < INDEX_RECORD_SIZE * 2 {
+        return Vec::new();
+    }
+
+    let mut hits = Vec::new();
+    for record_offset in (0..=bytes.len() - (INDEX_RECORD_SIZE * 2)).step_by(INDEX_RECORD_SIZE) {
+        let next_offset = record_offset + INDEX_RECORD_SIZE;
+        let current_matches = record_size_at(bytes, record_offset) == Some(current_size)
+            && record_original_size_at(bytes, record_offset) == Some(current_size)
+            && record_md5_at(bytes, record_offset) == Some(current_md5.as_slice());
+        if !current_matches {
+            continue;
+        }
+
+        let next_matches = record_size_at(bytes, next_offset) == Some(next_size)
+            && record_original_size_at(bytes, next_offset) == Some(next_size)
+            && record_md5_at(bytes, next_offset) == Some(next_md5.as_slice());
+        if next_matches {
+            hits.push(record_offset);
+        }
+    }
+
+    hits
+}
+
+fn print_hit_summary(label: &str, pool_root: &Path, hits: &[(PathBuf, Vec<usize>)]) {
+    let total_hits: usize = hits.iter().map(|(_, offsets)| offsets.len()).sum();
+    println!(
+        "index_scan {label}: total_hits={total_hits} files={} ",
+        hits.len()
+    );
+    for (path, offsets) in hits.iter().take(8) {
+        let relative = path.strip_prefix(pool_root).unwrap_or(path);
+        println!(
+            "    {} :: count={} offsets={}",
+            relative.display(),
+            offsets.len(),
+            offsets
+                .iter()
+                .take(8)
+                .map(|offset| format!("0x{offset:X}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+}
+
+fn scan_candidate_index_uniqueness(
+    backup_root: &Path,
+    manifest: &CandidateChunkManifest,
+) -> Result<()> {
+    let Some(next_record) = manifest.records.get(1) else {
+        println!("index_scan skipped: need at least two candidate records");
+        return Ok(());
+    };
+    let current_record = &manifest.records[0];
+    let pool_root = backup_root.join("Pool").join("0");
+    let index_files = collect_index_files(&pool_root)?;
+    let mut rec0_md5_hits = Vec::new();
+    let mut rec1_md5_hits = Vec::new();
+    let mut adjacent_pair_hits = Vec::new();
+
+    for path in index_files {
+        let bytes = std::fs::read(&path)?;
+
+        let rec0_offsets = aligned_record_md5_offsets(&bytes, &current_record.md5);
+        if !rec0_offsets.is_empty() {
+            rec0_md5_hits.push((path.clone(), rec0_offsets));
+        }
+
+        let rec1_offsets = aligned_record_md5_offsets(&bytes, &next_record.md5);
+        if !rec1_offsets.is_empty() {
+            rec1_md5_hits.push((path.clone(), rec1_offsets));
+        }
+
+        let pair_offsets = find_adjacent_candidate_pair_offsets(
+            &bytes,
+            current_record.logical_size,
+            &current_record.md5,
+            next_record.logical_size,
+            &next_record.md5,
+        );
+        if !pair_offsets.is_empty() {
+            adjacent_pair_hits.push((path, pair_offsets));
+        }
+    }
+
+    print_hit_summary("rec0_md5", &pool_root, &rec0_md5_hits);
+    print_hit_summary("rec1_md5", &pool_root, &rec1_md5_hits);
+    print_hit_summary("rec0_rec1_adjacent_pair", &pool_root, &adjacent_pair_hits);
+    Ok(())
 }
 
 fn parse_layout_d_index_offset(second_level: &[u8]) -> Option<u32> {
@@ -451,7 +601,14 @@ fn main() -> Result<()> {
     let source_arg = args
         .next()
         .unwrap_or_else(|| "/photo/pool-beaverCres-20191227/SANY4234.JPG".to_string());
-    let compare_path = args.next();
+    let remaining_args = args.collect::<Vec<_>>();
+    let compare_path = remaining_args
+        .iter()
+        .find(|arg| arg.as_str() != "--scan-index-uniqueness")
+        .cloned();
+    let scan_index_uniqueness = remaining_args
+        .iter()
+        .any(|arg| arg == "--scan-index-uniqueness");
 
     let archive = BackupArchive::open(r"J:\nas-ds418j_1.hbk\SynologyHyperBackup.bkpi")?;
     let source = VirtualPath::default().resolve(&source_arg)?;
@@ -509,6 +666,14 @@ fn main() -> Result<()> {
         }
     } else {
         println!("candidate_manifest=NONE");
+    }
+
+    if scan_index_uniqueness {
+        if let Some(manifest) = &candidate_manifest {
+            scan_candidate_index_uniqueness(archive.backup_root(), manifest)?;
+        } else {
+            println!("index_scan skipped: no candidate manifest");
+        }
     }
 
     for (index, chunk_ref) in file_chunk_record.chunk_index_refs.iter().take(8).enumerate() {
@@ -634,6 +799,143 @@ fn main() -> Result<()> {
                         .as_ref()
                         .and_then(|manifest| manifest.records.first())
                 {
+                    if resolved.flags == 0x2A {
+                        let vendor_prepared = read_bucket_window_bytes(
+                            archive.backup_root(),
+                            resolved.bucket_segment_id,
+                            resolved.bucket_id,
+                            0x01BD_6984,
+                            0x1CFA,
+                        )?;
+                        let vendor_prepared_head_len = 32.min(vendor_prepared.len());
+                        println!(
+                            "    vendor_prepared_probe off=0x1BD6984 len=0x1CFA head={}",
+                            hex_bytes(&vendor_prepared[..vendor_prepared_head_len]),
+                        );
+                        if let Ok(decoded) = decompress(
+                            &vendor_prepared,
+                            usize::try_from(record.logical_size)
+                                .expect("logical size fits usize"),
+                        ) {
+                            let decoded_md5: [u8; 16] = Md5::digest(&decoded).into();
+                            println!(
+                                "    vendor_prepared_probe raw_lz4 decoded_len={} md5_match={} head={}",
+                                decoded.len(),
+                                decoded_md5 == record.md5,
+                                hex_bytes(&decoded[..16.min(decoded.len())]),
+                            );
+                        }
+
+                        let mut vendor_prepared_size_prefixed = Vec::with_capacity(4 + vendor_prepared.len());
+                        vendor_prepared_size_prefixed
+                            .extend_from_slice(&record.logical_size.to_le_bytes());
+                        vendor_prepared_size_prefixed.extend_from_slice(&vendor_prepared);
+                        if let Ok(decoded) = decompress_size_prepended(&vendor_prepared_size_prefixed) {
+                            let decoded_md5: [u8; 16] = Md5::digest(&decoded).into();
+                            println!(
+                                "    vendor_prepared_probe size_prefixed_lz4 decoded_len={} md5_match={} head={}",
+                                decoded.len(),
+                                decoded_md5 == record.md5,
+                                hex_bytes(&decoded[..16.min(decoded.len())]),
+                            );
+                        }
+
+                        let vendor_adjacent_prepared = read_bucket_window_bytes(
+                            archive.backup_root(),
+                            12,
+                            1112,
+                            0x01BD_6984,
+                            usize::try_from(record.next_logical_size)
+                                .expect("next logical size fits usize"),
+                        )?;
+                        println!(
+                            "    vendor_adjacent_probe bucket=12/1112 off=0x1BD6984 len={} md5={}",
+                            vendor_adjacent_prepared.len(),
+                            hex_bytes(Md5::digest(&vendor_adjacent_prepared).as_slice()),
+                        );
+                        let vendor_logical_stream_base = 0x01BD_6984_u32
+                            .checked_sub(record.logical_size)
+                            .expect("prepared offset should exceed current logical size");
+                        let vendor_logical_current = read_bucket_window_bytes(
+                            archive.backup_root(),
+                            12,
+                            1112,
+                            vendor_logical_stream_base,
+                            usize::try_from(record.logical_size)
+                                .expect("logical size fits usize"),
+                        )?;
+                        let vendor_logical_current_md5: [u8; 16] =
+                            Md5::digest(&vendor_logical_current).into();
+                        println!(
+                            "    vendor_logical_probe bucket=12/1112 off=0x{vendor_logical_stream_base:08X} len={} md5_match={} md5={} head={}",
+                            vendor_logical_current.len(),
+                            vendor_logical_current_md5 == record.md5,
+                            hex_bytes(&vendor_logical_current_md5),
+                            hex_bytes(&vendor_logical_current[..16.min(vendor_logical_current.len())]),
+                        );
+                        probe_lz4_decode_variant(
+                            "vendor_adjacent_prepared",
+                            &vendor_adjacent_prepared,
+                            record.logical_size,
+                            &record.md5,
+                        );
+                        if let Ok(decoded) = decompress(
+                            &vendor_adjacent_prepared,
+                            usize::try_from(record.logical_size)
+                                .expect("logical size fits usize"),
+                        ) {
+                            let decoded_md5: [u8; 16] = Md5::digest(&decoded).into();
+                            println!(
+                                "    vendor_adjacent_probe raw_lz4 decoded_len={} md5_match={} head={}",
+                                decoded.len(),
+                                decoded_md5 == record.md5,
+                                hex_bytes(&decoded[..16.min(decoded.len())]),
+                            );
+                        }
+                    }
+
+                    if let Some(next_record) = candidate_manifest
+                        .as_ref()
+                        .and_then(|manifest| manifest.records.get(1))
+                    {
+                        probe_repeating_seed_remaps(
+                            "next_candidate_md5",
+                            &bytes,
+                            record.logical_size,
+                            &record.md5,
+                            &next_record.md5,
+                        );
+                    }
+
+                    probe_repeating_seed_remaps(
+                        "candidate_crc32_be",
+                        &bytes,
+                        record.logical_size,
+                        &record.md5,
+                        &record.crc32.to_be_bytes(),
+                    );
+                    probe_repeating_seed_remaps(
+                        "candidate_crc32_le",
+                        &bytes,
+                        record.logical_size,
+                        &record.md5,
+                        &record.crc32.to_le_bytes(),
+                    );
+                    probe_repeating_seed_remaps(
+                        "candidate_next_size_be",
+                        &bytes,
+                        record.logical_size,
+                        &record.md5,
+                        &record.next_logical_size.to_be_bytes(),
+                    );
+                    probe_repeating_seed_remaps(
+                        "candidate_next_size_le",
+                        &bytes,
+                        record.logical_size,
+                        &record.md5,
+                        &record.next_logical_size.to_le_bytes(),
+                    );
+
                     for extra_len in [16_usize, 32, 64] {
                         let extended = read_bucket_window_bytes(
                             archive.backup_root(),
