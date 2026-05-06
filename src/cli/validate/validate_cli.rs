@@ -116,9 +116,8 @@ impl ValidateArgs {
                         break;
                     };
                     progress.total_items += 1;
-                    progress.total_bytes = progress
-                        .total_bytes
-                        .saturating_add(target.compressed_size);
+                    progress.total_bytes =
+                        progress.total_bytes.saturating_add(target.compressed_size);
                     progress.total_logical_bytes = progress
                         .total_logical_bytes
                         .saturating_add(target.logical_size);
@@ -237,7 +236,13 @@ impl ValidateArgs {
                     );
                 }
             } else {
-                log_progress_event("complete", &outcome.as_target(), &progress, pending.len() + in_flight.len(), Some(&outcome));
+                log_progress_event(
+                    "complete",
+                    &outcome.as_target(),
+                    &progress,
+                    pending.len() + in_flight.len(),
+                    Some(&outcome),
+                );
             }
         }
 
@@ -273,9 +278,7 @@ impl ValidateArgs {
             progress.known_type_decodes,
         );
 
-        if stopped_due_to_error_limit
-            && let Some(limit_errors) = limit_errors
-        {
+        if stopped_due_to_error_limit && let Some(limit_errors) = limit_errors {
             println!(
                 "Stopped scheduling new work after reaching the error limit of {} failure(s).",
                 limit_errors,
@@ -299,10 +302,9 @@ impl ValidateArgs {
             return Ok(None);
         }
 
-        Ok(Some(
-            Pattern::new(&self.virtual_path)
-                .wrap_err_with(|| format!("Invalid virtual path glob {}", self.virtual_path))?,
-        ))
+        Ok(Some(Pattern::new(&self.virtual_path).wrap_err_with(
+            || format!("Invalid virtual path glob {}", self.virtual_path),
+        )?))
     }
 
     fn parse_stop_after(&self) -> Result<Option<Duration>> {
@@ -410,14 +412,12 @@ impl ValidationProgress {
 
     fn eta_by_items(&self) -> Option<Duration> {
         let rate = self.items_per_second();
-        (rate > f64::EPSILON)
-            .then(|| Duration::from_secs_f64(self.items_remaining() as f64 / rate))
+        (rate > f64::EPSILON).then(|| Duration::from_secs_f64(self.items_remaining() as f64 / rate))
     }
 
     fn eta_by_bytes(&self) -> Option<Duration> {
         let rate = self.bytes_per_second();
-        (rate > f64::EPSILON)
-            .then(|| Duration::from_secs_f64(self.bytes_remaining() as f64 / rate))
+        (rate > f64::EPSILON).then(|| Duration::from_secs_f64(self.bytes_remaining() as f64 / rate))
     }
 }
 
@@ -599,7 +599,10 @@ impl<'a> ValidationTargetCollector<'a> {
         self.entries_to_visit.clear();
     }
 
-    fn next_target(&mut self, progress: &mut ValidationProgress) -> Result<Option<ValidationTarget>> {
+    fn next_target(
+        &mut self,
+        progress: &mut ValidationProgress,
+    ) -> Result<Option<ValidationTarget>> {
         if self.stopped {
             return Ok(None);
         }
@@ -652,19 +655,19 @@ impl<'a> ValidationTargetCollector<'a> {
                         *limit_remaining -= 1;
                     }
 
-                    let compressed_size = match estimate_virtual_file_compressed_size(self.archive, &entry)
-                    {
-                        Ok(compressed_size) => compressed_size,
-                        Err(error) => {
-                            debug!(
-                                item_name = %entry.name,
-                                item_size = entry.size,
-                                error = %error,
-                                "Falling back to logical size for compressed-byte estimate"
-                            );
-                            entry.size
-                        }
-                    };
+                    let compressed_size =
+                        match estimate_virtual_file_compressed_size(self.archive, &entry) {
+                            Ok(compressed_size) => compressed_size,
+                            Err(error) => {
+                                debug!(
+                                    item_name = %entry.name,
+                                    item_size = entry.size,
+                                    error = %error,
+                                    "Falling back to logical size for compressed-byte estimate"
+                                );
+                                entry.size
+                            }
+                        };
                     let target = ValidationTarget {
                         path,
                         name: entry.name,
@@ -720,7 +723,8 @@ fn resolve_glob_search_root(archive: &BackupArchive, virtual_path: &str) -> Resu
 }
 
 fn contains_glob_meta(text: &str) -> bool {
-    text.chars().any(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}'))
+    text.chars()
+        .any(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}'))
 }
 
 fn format_optional_duration(duration: Option<Duration>) -> String {
@@ -750,8 +754,10 @@ fn estimate_virtual_file_compressed_size(
         read_virtual_file_record(archive.virtual_file_index_dir_path(), off_virtual_file)?;
     let file_chunk_index_dir =
         archive.file_chunk_index_dir_for_id(virtual_file_record.file_chunk_index_id)?;
-    let file_chunk_record =
-        read_file_chunk_record(file_chunk_index_dir, u64::from(virtual_file_record.file_chunk_offset))?;
+    let file_chunk_record = read_file_chunk_record(
+        file_chunk_index_dir,
+        u64::from(virtual_file_record.file_chunk_offset),
+    )?;
     let chunk_index_dir = archive.chunk_index_dir();
     let bucket_data_dir = archive.bucket_data_dir();
     let mut remaining_logical_bytes = entry.size;
@@ -791,7 +797,10 @@ fn sum_resolved_chunk_ref(
     remaining_logical_bytes: &mut u64,
 ) -> Result<u64> {
     let resolved = resolve_chunk_ref(chunk_index_dir, bucket_data_dir, chunk_ref)?;
-    Ok(account_resolved_chunk(ref_to_compressed_size(resolved), remaining_logical_bytes))
+    Ok(account_resolved_chunk(
+        ref_to_compressed_size(resolved),
+        remaining_logical_bytes,
+    ))
 }
 
 fn ref_to_compressed_size(resolution: ChunkRefResolution) -> Option<(u64, u64)> {
@@ -831,28 +840,26 @@ fn sum_continuation_blocks(
 
         let continuation_offset = continuation.table_offset + continuation.table_prefix_bytes;
         if has_shard_at_offset(file_chunk_index_dir, continuation_offset) {
-            total_compressed_bytes = total_compressed_bytes.saturating_add(
-                sum_file_chunk_continuation_block(
+            total_compressed_bytes =
+                total_compressed_bytes.saturating_add(sum_file_chunk_continuation_block(
                     file_chunk_index_dir,
                     chunk_index_dir,
                     bucket_data_dir,
                     remaining_logical_bytes,
                     continuation_offset,
                     &mut current_continuation,
-                )?,
-            );
+                )?);
             continue;
         }
 
         if has_shard_at_offset(chunk_index_dir, continuation_offset) {
-            total_compressed_bytes = total_compressed_bytes.saturating_add(
-                sum_chunk_index_descriptor_run(
+            total_compressed_bytes =
+                total_compressed_bytes.saturating_add(sum_chunk_index_descriptor_run(
                     chunk_index_dir,
                     bucket_data_dir,
                     remaining_logical_bytes,
                     continuation_offset,
-                )?,
-            );
+                )?);
             continue;
         }
 

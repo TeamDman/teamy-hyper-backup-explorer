@@ -31,7 +31,9 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn find_signature_offset(bytes: &[u8], needle: &[u8]) -> Option<usize> {
-    bytes.windows(needle.len()).position(|window| window == needle)
+    bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn read_chunk_descriptor_bytes(
@@ -155,7 +157,10 @@ fn collect_index_files(root: &Path) -> Result<Vec<PathBuf>> {
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
                 pending.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "index") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "index")
+            {
                 files.push(path);
             }
         }
@@ -180,12 +185,14 @@ fn record_md5_at(bytes: &[u8], record_offset: usize) -> Option<&[u8]> {
 }
 
 fn record_size_at(bytes: &[u8], record_offset: usize) -> Option<u32> {
-    bytes.get(record_offset..record_offset + 4)
+    bytes
+        .get(record_offset..record_offset + 4)
         .map(|size| u32::from_be_bytes(size.try_into().expect("4-byte slice")))
 }
 
 fn record_original_size_at(bytes: &[u8], record_offset: usize) -> Option<u32> {
-    bytes.get(record_offset + 8..record_offset + 12)
+    bytes
+        .get(record_offset + 8..record_offset + 12)
         .map(|size| u32::from_be_bytes(size.try_into().expect("4-byte slice")))
 }
 
@@ -290,8 +297,14 @@ fn scan_candidate_index_uniqueness(
 }
 
 fn parse_layout_d_index_offset(second_level: &[u8]) -> Option<u32> {
-    (second_level.len() >= 17)
-        .then(|| u32::from_be_bytes([second_level[13], second_level[14], second_level[15], second_level[16]]))
+    (second_level.len() >= 17).then(|| {
+        u32::from_be_bytes([
+            second_level[13],
+            second_level[14],
+            second_level[15],
+            second_level[16],
+        ])
+    })
 }
 
 fn probe_lz4_decode_variant(
@@ -302,7 +315,10 @@ fn probe_lz4_decode_variant(
 ) {
     for skip in 0..=32.min(remapped.len()) {
         let candidate = &remapped[skip..];
-        if let Ok(decoded) = decompress(candidate, usize::try_from(logical_size).expect("logical size fits usize")) {
+        if let Ok(decoded) = decompress(
+            candidate,
+            usize::try_from(logical_size).expect("logical size fits usize"),
+        ) {
             let md5: [u8; 16] = Md5::digest(&decoded).into();
             let head_len = 16.min(decoded.len());
             println!(
@@ -365,7 +381,12 @@ fn probe_lz4_remaps(raw_chunk: &[u8], logical_size: u32, expected_md5: &[u8; 16]
 
     for key in 0_u8..=255 {
         let remapped = raw_chunk.iter().map(|byte| byte ^ key).collect::<Vec<_>>();
-        probe_lz4_decode_variant(&format!("xor_{key:02X}"), &remapped, logical_size, expected_md5);
+        probe_lz4_decode_variant(
+            &format!("xor_{key:02X}"),
+            &remapped,
+            logical_size,
+            expected_md5,
+        );
     }
 
     for key in 0_u8..=255 {
@@ -373,7 +394,12 @@ fn probe_lz4_remaps(raw_chunk: &[u8], logical_size: u32, expected_md5: &[u8; 16]
             .iter()
             .map(|byte| byte.wrapping_sub(key))
             .collect::<Vec<_>>();
-        probe_lz4_decode_variant(&format!("sub_{key:02X}"), &remapped, logical_size, expected_md5);
+        probe_lz4_decode_variant(
+            &format!("sub_{key:02X}"),
+            &remapped,
+            logical_size,
+            expected_md5,
+        );
     }
 
     for key in 0_u8..=255 {
@@ -381,7 +407,12 @@ fn probe_lz4_remaps(raw_chunk: &[u8], logical_size: u32, expected_md5: &[u8; 16]
             .iter()
             .map(|byte| byte.wrapping_add(key))
             .collect::<Vec<_>>();
-        probe_lz4_decode_variant(&format!("add_{key:02X}"), &remapped, logical_size, expected_md5);
+        probe_lz4_decode_variant(
+            &format!("add_{key:02X}"),
+            &remapped,
+            logical_size,
+            expected_md5,
+        );
     }
 
     let mut cumulative_raw = Vec::with_capacity(raw_chunk.len());
@@ -390,7 +421,12 @@ fn probe_lz4_remaps(raw_chunk: &[u8], logical_size: u32, expected_md5: &[u8; 16]
         acc = acc.wrapping_add(*byte);
         cumulative_raw.push(acc);
     }
-    probe_lz4_decode_variant("cumulative_raw", &cumulative_raw, logical_size, expected_md5);
+    probe_lz4_decode_variant(
+        "cumulative_raw",
+        &cumulative_raw,
+        logical_size,
+        expected_md5,
+    );
 
     let mut cumulative_sub80 = Vec::with_capacity(raw_chunk.len());
     let mut acc = 0_u8;
@@ -627,7 +663,10 @@ fn main() -> Result<()> {
         &file_chunk_index_dir,
         u64::from(virtual_record.file_chunk_offset),
     )?;
-    let candidate_chunk_db_path = archive.backup_root().join("Config").join("candidate_chunk.db");
+    let candidate_chunk_db_path = archive
+        .backup_root()
+        .join("Config")
+        .join("candidate_chunk.db");
     let candidate_manifest = entry
         .name_id()
         .map(|name_id| load_candidate_chunk_manifest(&candidate_chunk_db_path, name_id))
@@ -676,7 +715,12 @@ fn main() -> Result<()> {
         }
     }
 
-    for (index, chunk_ref) in file_chunk_record.chunk_index_refs.iter().take(8).enumerate() {
+    for (index, chunk_ref) in file_chunk_record
+        .chunk_index_refs
+        .iter()
+        .take(8)
+        .enumerate()
+    {
         println!("    file_chunk_ref[{index}]={chunk_ref}");
     }
 
@@ -814,8 +858,7 @@ fn main() -> Result<()> {
                         );
                         if let Ok(decoded) = decompress(
                             &vendor_prepared,
-                            usize::try_from(record.logical_size)
-                                .expect("logical size fits usize"),
+                            usize::try_from(record.logical_size).expect("logical size fits usize"),
                         ) {
                             let decoded_md5: [u8; 16] = Md5::digest(&decoded).into();
                             println!(
@@ -826,11 +869,14 @@ fn main() -> Result<()> {
                             );
                         }
 
-                        let mut vendor_prepared_size_prefixed = Vec::with_capacity(4 + vendor_prepared.len());
+                        let mut vendor_prepared_size_prefixed =
+                            Vec::with_capacity(4 + vendor_prepared.len());
                         vendor_prepared_size_prefixed
                             .extend_from_slice(&record.logical_size.to_le_bytes());
                         vendor_prepared_size_prefixed.extend_from_slice(&vendor_prepared);
-                        if let Ok(decoded) = decompress_size_prepended(&vendor_prepared_size_prefixed) {
+                        if let Ok(decoded) =
+                            decompress_size_prepended(&vendor_prepared_size_prefixed)
+                        {
                             let decoded_md5: [u8; 16] = Md5::digest(&decoded).into();
                             println!(
                                 "    vendor_prepared_probe size_prefixed_lz4 decoded_len={} md5_match={} head={}",
@@ -861,8 +907,7 @@ fn main() -> Result<()> {
                             12,
                             1112,
                             vendor_logical_stream_base,
-                            usize::try_from(record.logical_size)
-                                .expect("logical size fits usize"),
+                            usize::try_from(record.logical_size).expect("logical size fits usize"),
                         )?;
                         let vendor_logical_current_md5: [u8; 16] =
                             Md5::digest(&vendor_logical_current).into();
@@ -871,7 +916,9 @@ fn main() -> Result<()> {
                             vendor_logical_current.len(),
                             vendor_logical_current_md5 == record.md5,
                             hex_bytes(&vendor_logical_current_md5),
-                            hex_bytes(&vendor_logical_current[..16.min(vendor_logical_current.len())]),
+                            hex_bytes(
+                                &vendor_logical_current[..16.min(vendor_logical_current.len())]
+                            ),
                         );
                         probe_lz4_decode_variant(
                             "vendor_adjacent_prepared",
@@ -881,8 +928,7 @@ fn main() -> Result<()> {
                         );
                         if let Ok(decoded) = decompress(
                             &vendor_adjacent_prepared,
-                            usize::try_from(record.logical_size)
-                                .expect("logical size fits usize"),
+                            usize::try_from(record.logical_size).expect("logical size fits usize"),
                         ) {
                             let decoded_md5: [u8; 16] = Md5::digest(&decoded).into();
                             println!(

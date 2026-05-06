@@ -1,13 +1,18 @@
 use crate::annicuration::AnnicurationProject;
+use crate::annicuration::BACKUP_TREE_VIEW_ID;
 use crate::annicuration::DecompressionQueueProjection;
 use crate::annicuration::EnsureDecompressedOutcome;
 use crate::annicuration::EnsureDecompressedRequest;
+use crate::annicuration::INDICATED_ITEMS_VIEW_ID;
 use crate::annicuration::ProjectEvent;
 use crate::annicuration::RecentProjectsFile;
 use crate::annicuration::ensure_decompressed_output_cancellable;
 use crate::annicuration::read_recent_projects;
 use crate::annicuration::record_recent_project;
 use crate::hyper::BackupArchive;
+use crate::hyper::DirectoryEntry;
+use crate::hyper::EntryKind;
+use crate::hyper::VirtualPath;
 use crate::paths::APP_HOME;
 use crate::ui::behavior::DecompressionJobSummarySnapshot;
 use crate::ui::behavior::DecompressionQueueSnapshot;
@@ -18,6 +23,7 @@ use crate::ui::behavior::HyperBackupUiBehavior;
 use crate::ui::behavior::HyperBackupUiPane;
 use crate::ui::behavior::PreviewDisplaySource;
 use crate::ui::behavior::PreviewDisplayTarget;
+use crate::ui::behavior::TreeViewId;
 use crate::ui::behavior::capture_tree_layout;
 use crate::ui::behavior::create_default_tree;
 use crate::ui::behavior::restore_tree_from_layout;
@@ -29,9 +35,6 @@ use crate::ui::state::HyperBackupUiState;
 use crate::ui::state::SelectedEntry;
 use crate::ui::state::SelectionRequest;
 use crate::ui::state::VisibleTreeEntry;
-use crate::hyper::DirectoryEntry;
-use crate::hyper::EntryKind;
-use crate::hyper::VirtualPath;
 use eframe::egui;
 use eyre::eyre;
 use rfd::FileDialog;
@@ -44,6 +47,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
 use std::sync::mpsc::TryRecvError;
 use std::thread;
 use std::time::Duration;
@@ -79,12 +83,15 @@ struct HyperBackupUiApp {
     active_backup_path: Option<PathBuf>,
     project: Option<AnnicurationProject>,
     recent_projects: RecentProjectsFile,
+    project_open: ProjectOpenState,
     status_message: Option<String>,
     queue: DecompressionQueueState,
     preview_load: PreviewLoadState,
     file_types: FileTypeState,
     backup_tree_discovery: BackupTreeDiscoveryState,
+    persisted_tree_restore: PersistedTreeRestoreState,
     selection_history: SelectionHistoryState,
+    last_selection_view: TreeViewId,
     state: HyperBackupUiState,
     tree: egui_tiles::Tree<HyperBackupUiPane>,
 }
@@ -99,12 +106,15 @@ impl HyperBackupUiApp {
             active_backup_path,
             project: None,
             recent_projects: read_recent_projects(&APP_HOME).unwrap_or_default(),
+            project_open: ProjectOpenState::default(),
             status_message: None,
             queue: DecompressionQueueState::default(),
             preview_load: PreviewLoadState::default(),
             file_types: FileTypeState::default(),
             backup_tree_discovery: BackupTreeDiscoveryState::default(),
+            persisted_tree_restore: PersistedTreeRestoreState::default(),
             selection_history: SelectionHistoryState::default(),
+            last_selection_view: TreeViewId::BackupTree,
             state: HyperBackupUiState::default(),
             tree: create_default_tree(),
         }
@@ -119,47 +129,44 @@ impl HyperBackupUiApp {
         self.cancel_all_preview_jobs();
         self.cancel_file_type_scan();
         self.cancel_backup_tree_discovery();
+        self.cancel_persisted_tree_restore();
         self.cancel_decompression_jobs();
     }
 
+    fn reset_loaded_project_state(&mut self) {
+        self.archive = None;
+        self.active_backup_path = None;
+        self.project = None;
+        self.reset_preview_load_state();
+        self.file_types = FileTypeState::default();
+        self.backup_tree_discovery = BackupTreeDiscoveryState::default();
+        self.persisted_tree_restore = PersistedTreeRestoreState::default();
+        self.selection_history = SelectionHistoryState::default();
+        self.last_selection_view = TreeViewId::BackupTree;
+        self.state = HyperBackupUiState::default();
+        self.queue = DecompressionQueueState::default();
+        self.tree = create_default_tree();
+    }
+
     fn open_project(&mut self, path: &Path) {
-        match AnnicurationProject::open(path) {
-            Ok(mut project) => {
-                self.cancel_background_workers();
-                let backup_to_open = project.config().last_active_backup.clone();
-                if let Err(error) = record_recent_project(&APP_HOME, project.home()) {
-                    self.status_message = Some(format!(
-                        "Project opened, but recents update failed: {error}"
-                    ));
-                } else {
-                    self.status_message =
-                        Some(format!("Opened project {}", project.home().display()));
-                }
-                self.recent_projects = read_recent_projects(&APP_HOME).unwrap_or_default();
-                self.archive = None;
-                self.active_backup_path = None;
-                self.reset_preview_load_state();
-                self.file_types = FileTypeState::default();
-                self.backup_tree_discovery = BackupTreeDiscoveryState::default();
-                self.selection_history = SelectionHistoryState::default();
-                self.state = HyperBackupUiState::default();
-                self.queue = DecompressionQueueState::default();
-                self.tree = create_default_tree();
-                if let Some(path) = backup_to_open {
-                    self.open_backup_for_project(&mut project, &path);
-                }
-                self.project = Some(project);
-                self.restore_panel_layout_state();
-                self.restore_backup_tree_view_state();
-                self.configure_queue_from_project();
-                if self.archive.is_some() {
-                    self.reconcile_decompression_queue();
-                }
-            }
-            Err(error) => {
-                self.status_message = Some(format!("Failed to open project: {error}"));
-            }
+        if self.project_open.is_loading() {
+            self.status_message = Some("A project is already loading".to_string());
+            return;
         }
+
+        self.cancel_background_workers();
+        self.reset_loaded_project_state();
+
+        let requested_path = path.to_path_buf();
+        let (sender, receiver) = mpsc::channel();
+        self.project_open = ProjectOpenState {
+            requested_path: Some(requested_path.clone()),
+            progress: Some(ProjectOpenProgress::OPENING_PROJECT),
+            receiver: Some(receiver),
+        };
+        self.status_message = Some(format!("Opening project {}", requested_path.display()));
+
+        thread::spawn(move || open_project_in_background(requested_path, sender));
     }
 
     fn create_project(&mut self, path: &Path) {
@@ -175,15 +182,7 @@ impl HyperBackupUiApp {
                         Some(format!("Created project {}", project.home().display()));
                 }
                 self.recent_projects = read_recent_projects(&APP_HOME).unwrap_or_default();
-                self.archive = None;
-                self.active_backup_path = None;
-                self.reset_preview_load_state();
-                self.file_types = FileTypeState::default();
-                self.backup_tree_discovery = BackupTreeDiscoveryState::default();
-                self.selection_history = SelectionHistoryState::default();
-                self.state = HyperBackupUiState::default();
-                self.queue = DecompressionQueueState::default();
-                self.tree = create_default_tree();
+                self.reset_loaded_project_state();
                 self.project = Some(project);
                 self.restore_panel_layout_state();
                 self.configure_queue_from_project();
@@ -217,15 +216,9 @@ impl HyperBackupUiApp {
         }) {
             Ok((canonical, archive)) => {
                 self.cancel_background_workers();
+                self.reset_loaded_project_state();
                 self.active_backup_path = Some(canonical.clone());
                 self.archive = Some(archive);
-                self.reset_preview_load_state();
-                self.file_types = FileTypeState::default();
-                self.backup_tree_discovery = BackupTreeDiscoveryState::default();
-                self.selection_history = SelectionHistoryState::default();
-                self.state = HyperBackupUiState::default();
-                self.queue = DecompressionQueueState::default();
-                self.tree = create_default_tree();
                 self.status_message = Some(format!("Opened backup {}", canonical.display()));
             }
             Err(error) => {
@@ -233,12 +226,101 @@ impl HyperBackupUiApp {
             }
         }
     }
+
+    fn poll_project_open(&mut self) {
+        let mut updates = Vec::new();
+        let mut disconnected = false;
+        if let Some(receiver) = self.project_open.receiver.as_ref() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(update) => updates.push(update),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for update in updates {
+            match update {
+                ProjectOpenUpdate::Progress(progress) => {
+                    self.project_open.progress = Some(progress);
+                    self.status_message = Some(format!("Opening project: {}", progress.label));
+                }
+                ProjectOpenUpdate::Completed(result) => {
+                    self.project_open.receiver = None;
+                    self.project_open.progress = None;
+                    self.project_open.requested_path = None;
+                    match result {
+                        Ok(opened) => self.apply_opened_project(opened),
+                        Err(error) => {
+                            self.status_message = Some(error);
+                        }
+                    }
+                }
+            }
+        }
+
+        if disconnected && self.project_open.is_loading() {
+            self.project_open.receiver = None;
+            self.project_open.progress = None;
+            self.project_open.requested_path = None;
+            self.status_message =
+                Some("Project open worker stopped before reporting a result".to_string());
+        }
+    }
+
+    fn apply_opened_project(&mut self, opened: OpenedProjectState) {
+        let has_archive = opened.archive.is_some();
+        let expanded_path_count = opened
+            .project
+            .projection()
+            .tree_view_state(BACKUP_TREE_VIEW_ID)
+            .map_or(0, |state| state.expanded_paths().len());
+        let has_panel_layout = opened.project.config().ui_state.panel_layout.is_some();
+        let _span = info_span!(
+            "apply_opened_project_state",
+            has_archive,
+            expanded_path_count,
+            has_panel_layout
+        )
+        .entered();
+
+        info_span!("reset_loaded_project_state").in_scope(|| {
+            self.reset_loaded_project_state();
+        });
+        info_span!("install_opened_project_state").in_scope(|| {
+            self.project = Some(opened.project);
+            self.archive = opened.archive;
+            self.active_backup_path = opened.active_backup_path;
+            self.recent_projects = opened.recent_projects;
+        });
+        info_span!("restore_panel_layout_state").in_scope(|| {
+            self.restore_panel_layout_state();
+        });
+        info_span!("restore_backup_tree_view_state").in_scope(|| {
+            self.restore_backup_tree_view_state();
+        });
+        info_span!("configure_decompression_queue").in_scope(|| {
+            self.configure_queue_from_project();
+            if self.archive.is_some() {
+                self.reconcile_decompression_queue();
+            }
+        });
+        info_span!("set_project_open_status_message").in_scope(|| {
+            self.status_message = Some(opened.status_message);
+        });
+    }
 }
 
 impl eframe::App for HyperBackupUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_project_open();
         self.poll_preview_results(ctx);
         self.poll_backup_tree_discovery();
+        self.poll_persisted_tree_restore();
         self.poll_file_types();
         self.sync_backup_tree_flatten_discovery();
         self.handle_history_pointer_buttons(ctx);
@@ -318,8 +400,8 @@ impl eframe::App for HyperBackupUiApp {
             }
         });
 
-    self.persist_panel_layout_state();
-    self.persist_backup_tree_view_state();
+        self.persist_panel_layout_state();
+        self.persist_backup_tree_view_state();
 
         self.poll_decompression_results();
         self.spawn_decompression_jobs();
@@ -328,6 +410,8 @@ impl eframe::App for HyperBackupUiApp {
             || self.preview_load.has_active_jobs()
             || self.file_types.loading
             || self.backup_tree_discovery.loading
+            || self.persisted_tree_restore.loading
+            || self.project_open.is_loading()
         {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -335,13 +419,89 @@ impl eframe::App for HyperBackupUiApp {
 }
 
 #[derive(Debug, Default)]
+struct ProjectOpenState {
+    requested_path: Option<PathBuf>,
+    progress: Option<ProjectOpenProgress>,
+    receiver: Option<Receiver<ProjectOpenUpdate>>,
+}
+
+impl ProjectOpenState {
+    fn is_loading(&self) -> bool {
+        self.receiver.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProjectOpenProgress {
+    step: u32,
+    total_steps: u32,
+    label: &'static str,
+}
+
+impl ProjectOpenProgress {
+    const OPENING_PROJECT: Self = Self {
+        step: 1,
+        total_steps: 4,
+        label: "Reading project metadata and replaying project events",
+    };
+
+    const OPENING_BACKUP: Self = Self {
+        step: 2,
+        total_steps: 4,
+        label: "Opening the project's most recent backup",
+    };
+
+    const REFRESHING_RECENTS: Self = Self {
+        step: 3,
+        total_steps: 4,
+        label: "Refreshing recent projects",
+    };
+
+    #[must_use]
+    fn fraction(self) -> f32 {
+        self.step as f32 / self.total_steps as f32
+    }
+}
+
+#[derive(Debug)]
+enum ProjectOpenUpdate {
+    Progress(ProjectOpenProgress),
+    Completed(Result<OpenedProjectState, String>),
+}
+
+#[derive(Debug)]
+struct OpenedProjectState {
+    project: AnnicurationProject,
+    archive: Option<BackupArchive>,
+    active_backup_path: Option<PathBuf>,
+    recent_projects: RecentProjectsFile,
+    status_message: String,
+}
+
+#[derive(Debug)]
 struct PreviewLoadState {
     pending_selection: Option<PendingPreviewSelection>,
     hover_candidate: Option<HoveredPreviewCandidate>,
     hover_seen_this_frame: bool,
     visible_candidates: BTreeMap<String, VisiblePreviewCandidate>,
     jobs: BTreeMap<String, PreviewJobHandle>,
-    join_set: JoinSet<PreviewJobResult>,
+    result_sender: Sender<PreviewJobResult>,
+    result_receiver: Receiver<PreviewJobResult>,
+}
+
+impl Default for PreviewLoadState {
+    fn default() -> Self {
+        let (result_sender, result_receiver) = mpsc::channel();
+        Self {
+            pending_selection: None,
+            hover_candidate: None,
+            hover_seen_this_frame: false,
+            visible_candidates: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            result_sender,
+            result_receiver,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -361,8 +521,17 @@ struct BackupTreeDiscoveryState {
     cancel: Option<CancellationFlag>,
 }
 
+#[derive(Debug, Default)]
+struct PersistedTreeRestoreState {
+    loading: bool,
+    receiver: Option<Receiver<PersistedTreeRestoreUpdate>>,
+    cancel: Option<CancellationFlag>,
+    selected_paths: Vec<VirtualPath>,
+}
+
 #[derive(Debug, Clone)]
 struct PendingPreviewSelection {
+    view: TreeViewId,
     path: VirtualPath,
     entry: DirectoryEntry,
     request: SelectionRequest,
@@ -413,6 +582,22 @@ struct PreviewJobResult {
     path: VirtualPath,
     result: LoadedPreviewResult,
     cancelled: bool,
+}
+
+#[derive(Debug)]
+enum PersistedTreeRestoreUpdate {
+    DirectoryLoading {
+        path: VirtualPath,
+    },
+    DirectoryLoaded {
+        path: VirtualPath,
+        entries: Vec<DirectoryEntry>,
+    },
+    DirectoryFailed {
+        path: VirtualPath,
+        error: String,
+    },
+    Finished,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -524,10 +709,14 @@ impl HyperBackupUiApp {
         for action in actions {
             match action {
                 HyperBackupUiAction::RequestSelection {
+                    view,
                     path,
                     entry,
                     request,
-                } => self.request_selection(ctx, path, entry, request),
+                } => self.request_selection(ctx, view, path, entry, request),
+                HyperBackupUiAction::ToggleExpanded { view, path } => {
+                    self.toggle_tree_expanded(view, &path);
+                }
                 HyperBackupUiAction::HoverPreviewCandidate { path, entry } => {
                     self.observe_hover_preview_candidate(ctx, path, entry);
                 }
@@ -588,8 +777,9 @@ impl HyperBackupUiApp {
                         return;
                     };
                     if let Err(error) = project.add_indication_preset(&indication) {
-                        self.status_message =
-                            Some(format!("Failed to add indication preset {indication}: {error}"));
+                        self.status_message = Some(format!(
+                            "Failed to add indication preset {indication}: {error}"
+                        ));
                         return;
                     }
                     self.status_message = Some(format!("Added indication preset {indication}"));
@@ -622,7 +812,8 @@ impl HyperBackupUiApp {
                     let Some(project) = self.project.as_mut() else {
                         return;
                     };
-                    if let Err(error) = project.set_decompress_indication_enabled(&indication, enabled)
+                    if let Err(error) =
+                        project.set_decompress_indication_enabled(&indication, enabled)
                     {
                         self.status_message = Some(format!(
                             "Failed to update synced indication {indication}: {error}"
@@ -633,7 +824,9 @@ impl HyperBackupUiApp {
                     self.status_message = Some(if enabled {
                         format!("{indication} will now sync into the project indicated directory")
                     } else {
-                        format!("{indication} will no longer sync into the project indicated directory")
+                        format!(
+                            "{indication} will no longer sync into the project indicated directory"
+                        )
                     });
                     self.reconcile_decompression_queue();
                 }
@@ -673,6 +866,7 @@ impl HyperBackupUiApp {
     fn request_selection(
         &mut self,
         _ctx: &egui::Context,
+        view: TreeViewId,
         path: VirtualPath,
         entry: DirectoryEntry,
         request: SelectionRequest,
@@ -680,21 +874,22 @@ impl HyperBackupUiApp {
         let _span = info_span!("request_preview_selection").entered();
 
         if entry.kind != EntryKind::File || request.toggle || request.range {
-            self.apply_selection_now(&path, &entry, request);
+            self.apply_selection_now(view, &path, &entry, request);
             return;
         }
 
         if self.state.preview_cache().has_cached_result(&path) {
-            self.apply_selection_now(&path, &entry, request);
+            self.apply_selection_now(view, &path, &entry, request);
             return;
         }
 
         if self.archive.is_none() {
-            self.apply_selection_now(&path, &entry, request);
+            self.apply_selection_now(view, &path, &entry, request);
             return;
         }
 
         self.preview_load.pending_selection = Some(PendingPreviewSelection {
+            view,
             path: path.clone(),
             entry,
             request,
@@ -705,6 +900,7 @@ impl HyperBackupUiApp {
 
     fn apply_selection_now(
         &mut self,
+        view: TreeViewId,
         path: &VirtualPath,
         entry: &DirectoryEntry,
         request: SelectionRequest,
@@ -715,6 +911,7 @@ impl HyperBackupUiApp {
             .backup_tree_mut()
             .apply_selection(path, entry, request, &visible_entries);
         self.record_selection_history_event();
+        self.record_tree_selection_event(view);
     }
 
     fn poll_preview_results(&mut self, ctx: &egui::Context) {
@@ -723,15 +920,15 @@ impl HyperBackupUiApp {
             let _span = debug_span!("poll_preview_results").entered();
 
             loop {
-                let Some(join_result) = self.preview_load.join_set.try_join_next() else {
-                    break;
-                };
-                match join_result {
+                match self.preview_load.result_receiver.try_recv() {
                     Ok(job_result) => self.handle_preview_result(ctx, job_result),
-                    Err(error) => {
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
                         self.state.backup_tree_mut().clear_pending_selection();
                         self.preview_load.pending_selection = None;
-                        self.status_message = Some(format!("Preview worker failed: {error}"));
+                        self.status_message =
+                            Some("Preview worker channel disconnected".to_string());
+                        break;
                     }
                 }
             }
@@ -744,9 +941,11 @@ impl HyperBackupUiApp {
             return;
         }
 
-        self.state
-            .preview_cache_mut()
-            .store_loaded_result(ctx, &job_result.path, job_result.result);
+        self.state.preview_cache_mut().store_loaded_result(
+            ctx,
+            &job_result.path,
+            job_result.result,
+        );
 
         let should_commit = self
             .preview_load
@@ -760,7 +959,32 @@ impl HyperBackupUiApp {
         let Some(pending) = self.preview_load.pending_selection.take() else {
             return;
         };
-        self.apply_selection_now(&pending.path, &pending.entry, pending.request);
+        self.apply_selection_now(pending.view, &pending.path, &pending.entry, pending.request);
+    }
+
+    fn toggle_tree_expanded(&mut self, view: TreeViewId, path: &VirtualPath) {
+        let Some(archive) = self.archive.clone() else {
+            return;
+        };
+
+        let was_expanded = self.state.backup_tree().is_expanded(path);
+        self.state.backup_tree_mut().toggle_expanded(&archive, path);
+        let is_expanded = self.state.backup_tree().is_expanded(path);
+        if was_expanded == is_expanded {
+            return;
+        }
+
+        let Some(project) = self.project.as_mut() else {
+            return;
+        };
+        let result = if is_expanded {
+            project.record_tree_view_expanded(view.event_view_id(), path)
+        } else {
+            project.record_tree_view_collapsed(view.event_view_id(), path)
+        };
+        if let Err(error) = result {
+            self.status_message = Some(format!("Failed to persist tree expansion: {error}"));
+        }
     }
 
     fn observe_hover_preview_candidate(
@@ -795,10 +1019,9 @@ impl HyperBackupUiApp {
             return;
         }
 
-        self.preview_load.visible_candidates.insert(
-            path.render(),
-            VisiblePreviewCandidate { path, entry },
-        );
+        self.preview_load
+            .visible_candidates
+            .insert(path.render(), VisiblePreviewCandidate { path, entry });
     }
 
     fn drive_hover_prefetch(&mut self, ctx: &egui::Context) {
@@ -810,7 +1033,11 @@ impl HyperBackupUiApp {
         let Some(candidate) = self.preview_load.hover_candidate.clone() else {
             return;
         };
-        if self.state.preview_cache().has_cached_result(&candidate.path) {
+        if self
+            .state
+            .preview_cache()
+            .has_cached_result(&candidate.path)
+        {
             return;
         }
 
@@ -963,7 +1190,8 @@ impl HyperBackupUiApp {
                 handle.state = PreviewJobState::Running;
 
                 let worker_archive = archive.clone();
-                self.preview_load.join_set.spawn_blocking(move || {
+                let result_sender = self.preview_load.result_sender.clone();
+                thread::spawn(move || {
                     let () = {
                         #[cfg(feature = "tracy")]
                         let _span = debug_span!("load_preview_job").entered();
@@ -977,11 +1205,11 @@ impl HyperBackupUiApp {
                         max_texture_side,
                         Some(&cancel),
                     );
-                    PreviewJobResult {
+                    let _ = result_sender.send(PreviewJobResult {
                         path: request.path,
                         cancelled: cancel.is_cancelled(),
                         result,
-                    }
+                    });
                 });
             }
         };
@@ -1035,6 +1263,130 @@ impl HyperBackupUiApp {
         self.backup_tree_discovery.receiver = None;
     }
 
+    fn start_restore_backup_tree_view_state(&mut self) {
+        let (Some(project), Some(archive)) = (self.project.as_ref(), self.archive.clone()) else {
+            return;
+        };
+
+        let expanded_paths = project
+            .projection()
+            .tree_view_state(BACKUP_TREE_VIEW_ID)
+            .map(|state| state.expanded_paths().iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_else(|| project.config().ui_state.backup_tree_expanded_paths.clone());
+        let selected_paths = if let Some(selection) = project.projection().latest_tree_selection() {
+            self.last_selection_view = TreeViewId::from_event_view_id(selection.view_id())
+                .unwrap_or(TreeViewId::BackupTree);
+            selection
+                .selected_paths()
+                .iter()
+                .filter_map(|path| VirtualPath::default().resolve(path).ok())
+                .collect::<Vec<_>>()
+        } else {
+            project
+                .config()
+                .ui_state
+                .backup_tree_selected_path
+                .as_deref()
+                .and_then(|path| VirtualPath::default().resolve(path).ok())
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let restore_paths = persisted_tree_restore_paths(&expanded_paths, &selected_paths);
+        let scroll_offset_y = project.config().ui_state.backup_tree_scroll_offset_px as f32;
+        self.state
+            .backup_tree_mut()
+            .prepare_async_restore(&restore_paths, scroll_offset_y);
+        self.state
+            .backup_tree_mut()
+            .ensure_loaded(&archive, &VirtualPath::default());
+        self.persisted_tree_restore.selected_paths = selected_paths;
+        if let Some(selected_path) = self.persisted_tree_restore.selected_paths.last() {
+            self.state
+                .backup_tree_mut()
+                .set_pending_selection(selected_path);
+            let _ = self.try_restore_pending_tree_selection();
+        }
+
+        if restore_paths.is_empty() {
+            return;
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let cancel = CancellationFlag::default();
+        self.persisted_tree_restore.loading = true;
+        self.persisted_tree_restore.receiver = Some(receiver);
+        self.persisted_tree_restore.cancel = Some(cancel.clone());
+        thread::spawn(move || {
+            restore_expanded_tree_paths_in_background(archive, restore_paths, sender, cancel);
+        });
+    }
+
+    fn poll_persisted_tree_restore(&mut self) {
+        let mut finished = false;
+        loop {
+            let next_update = {
+                let Some(receiver) = self.persisted_tree_restore.receiver.as_ref() else {
+                    return;
+                };
+                receiver.try_recv()
+            };
+
+            match next_update {
+                Ok(PersistedTreeRestoreUpdate::DirectoryLoading { path }) => {
+                    self.state.backup_tree_mut().mark_directory_loading(&path);
+                }
+                Ok(PersistedTreeRestoreUpdate::DirectoryLoaded { path, entries }) => {
+                    self.state
+                        .backup_tree_mut()
+                        .apply_directory_load_result(&path, Ok(entries));
+                    self.state.backup_tree_mut().mark_directory_restored(&path);
+                    let _ = self.try_restore_pending_tree_selection();
+                }
+                Ok(PersistedTreeRestoreUpdate::DirectoryFailed { path, error }) => {
+                    self.state
+                        .backup_tree_mut()
+                        .apply_directory_load_result(&path, Err(error));
+                    self.state
+                        .backup_tree_mut()
+                        .mark_directory_restore_failed(&path);
+                    let _ = self.try_restore_pending_tree_selection();
+                }
+                Ok(PersistedTreeRestoreUpdate::Finished) => {
+                    finished = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+
+        if finished {
+            self.persisted_tree_restore.loading = false;
+            self.persisted_tree_restore.receiver = None;
+            self.persisted_tree_restore.cancel = None;
+            if !self.try_restore_pending_tree_selection()
+                && self.preview_load.pending_selection.is_none()
+            {
+                self.state.backup_tree_mut().clear_pending_selection();
+            }
+            self.persisted_tree_restore.selected_paths.clear();
+            self.state.backup_tree_mut().finish_async_restore();
+        }
+    }
+
+    fn cancel_persisted_tree_restore(&mut self) {
+        if let Some(cancel) = self.persisted_tree_restore.cancel.take() {
+            cancel.cancel();
+        }
+        self.persisted_tree_restore.loading = false;
+        self.persisted_tree_restore.receiver = None;
+        self.persisted_tree_restore.selected_paths.clear();
+        self.state.backup_tree_mut().finish_async_restore();
+    }
+
     fn cancel_decompression_jobs(&mut self) {
         for running_job in self.queue.running.values() {
             running_job.cancel.cancel();
@@ -1049,7 +1401,11 @@ impl HyperBackupUiApp {
         }
 
         if let Some(cursor) = self.selection_history.cursor
-            && self.selection_history.events.get(cursor).is_some_and(|event| event.entries == entries)
+            && self
+                .selection_history
+                .events
+                .get(cursor)
+                .is_some_and(|event| event.entries == entries)
         {
             return;
         }
@@ -1057,13 +1413,16 @@ impl HyperBackupUiApp {
         if let Some(cursor) = self.selection_history.cursor {
             self.selection_history.events.truncate(cursor + 1);
         }
-        self.selection_history.events.push(SelectionHistoryEvent { entries });
+        self.selection_history
+            .events
+            .push(SelectionHistoryEvent { entries });
         self.selection_history.cursor = self.selection_history.events.len().checked_sub(1);
     }
 
     fn handle_history_pointer_buttons(&mut self, ctx: &egui::Context) {
         let go_back = ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Extra1));
-        let go_forward = ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Extra2));
+        let go_forward =
+            ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Extra2));
         if go_back {
             self.navigate_selection_history(-1);
         }
@@ -1084,9 +1443,12 @@ impl HyperBackupUiApp {
         };
 
         self.selection_history.cursor = Some(next_index);
-        self.state.backup_tree_mut().restore_selection(&event.entries);
+        self.state
+            .backup_tree_mut()
+            .restore_selection(&event.entries);
         self.state.backup_tree_mut().clear_pending_selection();
         self.preview_load.pending_selection = None;
+        self.record_tree_selection_event(self.last_selection_view);
     }
 
     fn handle_random_selection_hotkey(&mut self, ctx: &egui::Context) {
@@ -1107,6 +1469,7 @@ impl HyperBackupUiApp {
         let entry = visible_entries[index].clone();
         self.request_selection(
             ctx,
+            TreeViewId::BackupTree,
             entry.path().clone(),
             entry.entry().clone(),
             SelectionRequest {
@@ -1238,14 +1601,21 @@ impl HyperBackupUiApp {
     }
 
     fn restore_backup_tree_view_state(&mut self) {
-        let (Some(project), Some(archive)) = (self.project.as_ref(), self.archive.as_ref()) else {
+        let Some(project) = self.project.as_ref() else {
             return;
         };
-        self.state.backup_tree_mut().restore_persisted_view(
-            archive,
-            &project.config().ui_state.backup_tree_expanded_paths,
-            project.config().ui_state.backup_tree_scroll_offset_px as f32,
-        );
+        let expanded_path_count = project
+            .projection()
+            .tree_view_state(BACKUP_TREE_VIEW_ID)
+            .map_or(0, |state| state.expanded_paths().len());
+        let scroll_offset_y = project.config().ui_state.backup_tree_scroll_offset_px as f32;
+        let _span = info_span!(
+            "restore_backup_tree_view_state_inner",
+            expanded_path_count,
+            scroll_offset_y
+        )
+        .entered();
+        self.start_restore_backup_tree_view_state();
     }
 
     fn restore_panel_layout_state(&mut self) {
@@ -1309,17 +1679,60 @@ impl HyperBackupUiApp {
             return;
         }
 
-        let expanded_paths = self.state.backup_tree().expanded_paths_for_persistence();
         let scroll_offset_px = self.state.backup_tree().scroll_offset_y().round().max(0.0) as u32;
-        if let Err(error) = project.set_backup_tree_view_state(expanded_paths, scroll_offset_px) {
+        if let Err(error) = project.set_backup_tree_scroll_offset_px(scroll_offset_px) {
             self.status_message = Some(format!("Failed to persist tree view state: {error}"));
         }
     }
 
+    fn try_restore_pending_tree_selection(&mut self) -> bool {
+        if self.preview_load.pending_selection.is_some() {
+            return false;
+        }
+
+        if self.persisted_tree_restore.selected_paths.is_empty() {
+            return false;
+        };
+        let restored = self
+            .state
+            .backup_tree_mut()
+            .restore_selection_paths(&self.persisted_tree_restore.selected_paths);
+        if restored == 0 {
+            return false;
+        }
+        if self
+            .persisted_tree_restore
+            .selected_paths
+            .last()
+            .is_some_and(|path| self.state.backup_tree().is_selected(path))
+        {
+            self.state.backup_tree_mut().clear_pending_selection();
+        }
+        true
+    }
+
+    fn record_tree_selection_event(&mut self, view: TreeViewId) {
+        self.last_selection_view = view;
+        let Some(project) = self.project.as_mut() else {
+            return;
+        };
+
+        let selected_paths = self
+            .state
+            .backup_tree()
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.path().clone())
+            .collect::<Vec<_>>();
+        if let Err(error) = project.record_tree_selection(view.event_view_id(), &selected_paths) {
+            self.status_message = Some(format!("Failed to persist selection state: {error}"));
+        }
+    }
     fn reconcile_decompression_queue(&mut self) {
         let Some(project) = self.project.as_ref() else {
             return;
         };
+        let _span = info_span!("reconcile_decompression_queue").entered();
         let known_outputs = self.queue.running.keys().cloned().collect();
         let requests = project.missing_decompression_requests(&known_outputs);
         let pending = self.queue.projection.replace_pending(requests);
@@ -1437,6 +1850,47 @@ impl HyperBackupUiApp {
     }
 }
 
+fn persisted_tree_restore_paths(
+    expanded_paths: &[String],
+    selected_paths: &[VirtualPath],
+) -> Vec<String> {
+    let mut restore_paths = expanded_paths
+        .iter()
+        .filter(|path| path.as_str() != "/")
+        .cloned()
+        .collect::<BTreeSet<_>>();
+
+    for selected_path in selected_paths {
+        let mut current = selected_path.parent();
+        while let Some(path) = current {
+            let rendered = path.render();
+            if rendered != "/" {
+                restore_paths.insert(rendered);
+            }
+            current = path.parent();
+        }
+    }
+
+    restore_paths.into_iter().collect()
+}
+
+impl TreeViewId {
+    fn event_view_id(self) -> &'static str {
+        match self {
+            Self::BackupTree => BACKUP_TREE_VIEW_ID,
+            Self::IndicatedItems => INDICATED_ITEMS_VIEW_ID,
+        }
+    }
+
+    fn from_event_view_id(view_id: &str) -> Option<Self> {
+        match view_id {
+            BACKUP_TREE_VIEW_ID => Some(Self::BackupTree),
+            INDICATED_ITEMS_VIEW_ID => Some(Self::IndicatedItems),
+            _ => None,
+        }
+    }
+}
+
 fn scan_file_types_progressively(
     archive: BackupArchive,
     sender: mpsc::Sender<FileTypeScanUpdate>,
@@ -1500,10 +1954,7 @@ fn scan_file_types_progressively(
     )));
 }
 
-fn build_file_type_summary(
-    total_files: u64,
-    counts: &BTreeMap<String, u64>,
-) -> FileTypeSummary {
+fn build_file_type_summary(total_files: u64, counts: &BTreeMap<String, u64>) -> FileTypeSummary {
     let mut rows = counts
         .iter()
         .map(|(extension, count)| FileTypeSummaryRow {
@@ -1570,7 +2021,133 @@ fn discover_backup_tree_flatten(
     let _ = sender.send(BackupTreeDiscoveryUpdate::Finished);
 }
 
-fn visible_backup_tree_entries(tree_state: &crate::ui::state::BackupTreeState) -> Vec<VisibleTreeEntry> {
+fn restore_expanded_tree_paths_in_background(
+    archive: BackupArchive,
+    expanded_paths: Vec<String>,
+    sender: mpsc::Sender<PersistedTreeRestoreUpdate>,
+    cancel: CancellationFlag,
+) {
+    let root = VirtualPath::default();
+    let mut loaded_directories = BTreeMap::<String, Vec<DirectoryEntry>>::new();
+    let root_entries = match archive.list_directory(&root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let _ = sender.send(PersistedTreeRestoreUpdate::DirectoryFailed {
+                path: root,
+                error: error.to_string(),
+            });
+            let _ = sender.send(PersistedTreeRestoreUpdate::Finished);
+            return;
+        }
+    };
+    loaded_directories.insert("/".to_string(), root_entries);
+
+    let mut sorted_paths = expanded_paths;
+    sorted_paths.sort_by_key(|path| path.matches('/').count());
+
+    for rendered_path in sorted_paths {
+        if cancel.is_cancelled() {
+            let _ = sender.send(PersistedTreeRestoreUpdate::Finished);
+            return;
+        }
+
+        let trimmed = rendered_path.trim_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let mut current = VirtualPath::default();
+        for component in trimmed.split('/') {
+            if cancel.is_cancelled() {
+                let _ = sender.send(PersistedTreeRestoreUpdate::Finished);
+                return;
+            }
+            if component.is_empty() {
+                continue;
+            }
+
+            let Some(entries) = loaded_directories.get(&current.render()) else {
+                break;
+            };
+            let Some(child_entry) = find_directory_entry(entries, component) else {
+                break;
+            };
+            let Ok(next) = current.resolve(component) else {
+                break;
+            };
+            let next_key = next.render();
+
+            if !loaded_directories.contains_key(&next_key) {
+                if sender
+                    .send(PersistedTreeRestoreUpdate::DirectoryLoading { path: next.clone() })
+                    .is_err()
+                {
+                    return;
+                }
+
+                let load_result = if current == root || child_entry.name_id().is_none() {
+                    archive.list_directory(&next)
+                } else {
+                    archive.list_directory_from_entry(&next, &child_entry)
+                };
+
+                match load_result {
+                    Ok(entries) => {
+                        loaded_directories.insert(next_key, entries.clone());
+                        if sender
+                            .send(PersistedTreeRestoreUpdate::DirectoryLoaded {
+                                path: next.clone(),
+                                entries,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        if sender
+                            .send(PersistedTreeRestoreUpdate::DirectoryFailed {
+                                path: next,
+                                error: error.to_string(),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            current = next;
+        }
+    }
+
+    let _ = sender.send(PersistedTreeRestoreUpdate::Finished);
+}
+
+fn find_directory_entry(
+    entries: &[DirectoryEntry],
+    requested_name: &str,
+) -> Option<DirectoryEntry> {
+    if let Some(entry) = entries.iter().find(|entry| entry.name == requested_name) {
+        return Some(entry.clone());
+    }
+
+    let mut case_insensitive_matches = entries
+        .iter()
+        .filter(|entry| entry.name.eq_ignore_ascii_case(requested_name));
+    let first_match = case_insensitive_matches.next()?.clone();
+    if case_insensitive_matches.next().is_some() {
+        return None;
+    }
+
+    Some(first_match)
+}
+
+fn visible_backup_tree_entries(
+    tree_state: &crate::ui::state::BackupTreeState,
+) -> Vec<VisibleTreeEntry> {
     tree_state
         .visible_entries()
         .into_iter()
@@ -1646,18 +2223,37 @@ impl DecompressionJobSummary {
 
 fn draw_project_picker(ui: &mut egui::Ui, app: &mut HyperBackupUiApp) {
     ui.heading("Open annicuration project");
-    ui.horizontal(|ui| {
-        if ui.button("Open project folder").clicked()
-            && let Some(path) = FileDialog::new().pick_folder()
-        {
-            app.open_project(&path);
-        }
-        if ui.button("Create project folder").clicked()
-            && let Some(path) = FileDialog::new().pick_folder()
-        {
-            app.create_project(&path);
-        }
+    ui.add_enabled_ui(!app.project_open.is_loading(), |ui| {
+        ui.horizontal(|ui| {
+            if ui.button("Open project folder").clicked()
+                && let Some(path) = FileDialog::new().pick_folder()
+            {
+                app.open_project(&path);
+            }
+            if ui.button("Create project folder").clicked()
+                && let Some(path) = FileDialog::new().pick_folder()
+            {
+                app.create_project(&path);
+            }
+        });
     });
+
+    if let Some(progress) = app.project_open.progress {
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.label(app.project_open.requested_path.as_ref().map_or_else(
+                || "Opening project".to_string(),
+                |path| format!("Opening {}", path.display()),
+            ));
+            ui.small(progress.label);
+            ui.add(
+                egui::ProgressBar::new(progress.fraction())
+                    .show_percentage()
+                    .animate(true),
+            );
+        });
+    }
+
     ui.separator();
     ui.label("Recent projects");
     let recent_projects = app.recent_projects.recent_projects.clone();
@@ -1669,12 +2265,101 @@ fn draw_project_picker(ui: &mut egui::Ui, app: &mut HyperBackupUiApp) {
         .id_salt("recent_projects_scroll")
         .show(ui, |ui| {
             for recent in recent_projects {
-                if ui.button(recent.path.display().to_string()).clicked() {
+                let clicked = ui
+                    .add_enabled(
+                        !app.project_open.is_loading(),
+                        egui::Button::new(recent.path.display().to_string()),
+                    )
+                    .clicked();
+                if clicked {
                     app.open_project(&recent.path);
                 }
                 ui.small(format!("Last opened: {}", recent.last_opened_at));
             }
         });
+}
+
+fn open_project_in_background(requested_path: PathBuf, sender: mpsc::Sender<ProjectOpenUpdate>) {
+    let _span = info_span!(
+        "open_project",
+        project_path = %requested_path.display()
+    )
+    .entered();
+
+    let _ = sender.send(ProjectOpenUpdate::Progress(
+        ProjectOpenProgress::OPENING_PROJECT,
+    ));
+    let mut project = match info_span!("open_annicuration_project")
+        .in_scope(|| AnnicurationProject::open(&requested_path))
+    {
+        Ok(project) => project,
+        Err(error) => {
+            let _ = sender.send(ProjectOpenUpdate::Completed(Err(format!(
+                "Failed to open project: {error}"
+            ))));
+            return;
+        }
+    };
+
+    let mut active_backup_path = None;
+    let mut archive = None;
+    let mut status_message = format!("Opened project {}", project.home().display());
+
+    if let Some(last_active_backup) = project.config().last_active_backup.clone() {
+        let _ = sender.send(ProjectOpenUpdate::Progress(
+            ProjectOpenProgress::OPENING_BACKUP,
+        ));
+        match info_span!(
+            "open_recent_backup",
+            backup_path = %last_active_backup.display()
+        )
+        .in_scope(|| {
+            project
+                .record_backup_opened(&last_active_backup)
+                .and_then(|canonical| {
+                    BackupArchive::open(&canonical).map(|archive| (canonical, archive))
+                })
+        }) {
+            Ok((canonical, opened_archive)) => {
+                status_message = format!(
+                    "Opened project {} and restored backup {}",
+                    project.home().display(),
+                    canonical.display()
+                );
+                active_backup_path = Some(canonical);
+                archive = Some(opened_archive);
+            }
+            Err(error) => {
+                status_message = format!(
+                    "Opened project {}, but failed to open backup: {error}",
+                    project.home().display()
+                );
+            }
+        }
+    }
+
+    let _ = sender.send(ProjectOpenUpdate::Progress(
+        ProjectOpenProgress::REFRESHING_RECENTS,
+    ));
+    let recent_projects = info_span!("refresh_recent_projects").in_scope(|| {
+        let mut status_suffix = None;
+        if let Err(error) = record_recent_project(&APP_HOME, project.home()) {
+            status_suffix = Some(format!("Recents update failed: {error}"));
+        }
+        let recent_projects = read_recent_projects(&APP_HOME).unwrap_or_default();
+        if let Some(suffix) = status_suffix {
+            status_message = format!("{status_message}. {suffix}");
+        }
+        recent_projects
+    });
+
+    let _ = sender.send(ProjectOpenUpdate::Completed(Ok(OpenedProjectState {
+        project,
+        archive,
+        active_backup_path,
+        recent_projects,
+        status_message,
+    })));
 }
 
 fn draw_backup_picker(ui: &mut egui::Ui, app: &mut HyperBackupUiApp) {

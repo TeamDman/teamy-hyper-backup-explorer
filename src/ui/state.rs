@@ -6,6 +6,7 @@ use crate::ui::preview::PreviewCache;
 use eframe::egui;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use tracing::info_span;
 
 #[derive(Debug, Default)]
 pub struct HyperBackupUiState {
@@ -43,7 +44,11 @@ impl HyperBackupUiState {
     pub fn backup_tree_preview_cache_and_workspace(
         &mut self,
     ) -> (&BackupTreeState, &mut PreviewCache, &PreviewWorkspaceState) {
-        (&self.backup_tree, &mut self.preview_cache, &self.preview_workspace)
+        (
+            &self.backup_tree,
+            &mut self.preview_cache,
+            &self.preview_workspace,
+        )
     }
 
     pub fn backup_tree_and_indicated_items_flatten_mut(
@@ -223,6 +228,8 @@ const fn canonical_uv_corners() -> [egui::Pos2; 4] {
 pub struct BackupTreeState {
     loaded_directories: BTreeMap<String, DirectoryLoadState>,
     expanded_paths: BTreeSet<String>,
+    auto_expand_pending_paths: BTreeSet<String>,
+    loading_directories: BTreeSet<String>,
     selected_entries: BTreeMap<String, SelectedEntry>,
     selection_order: Vec<String>,
     selection_anchor: Option<String>,
@@ -238,6 +245,8 @@ impl Default for BackupTreeState {
         Self {
             loaded_directories: BTreeMap::new(),
             expanded_paths: BTreeSet::new(),
+            auto_expand_pending_paths: BTreeSet::new(),
+            loading_directories: BTreeSet::new(),
             selected_entries: BTreeMap::new(),
             selection_order: Vec::new(),
             selection_anchor: None,
@@ -305,7 +314,10 @@ impl VisibleTreeEntry {
 }
 
 impl BackupTreeState {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "selection helper is exercised in tests")
+    )]
     pub fn select_only(&mut self, path: VirtualPath, entry: DirectoryEntry) {
         let key = path.render();
         self.clear_selection();
@@ -435,6 +447,40 @@ impl BackupTreeState {
         self.pending_selection = None;
     }
 
+    pub fn try_restore_selection_path(&mut self, path: &VirtualPath) -> bool {
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        let parent = path.parent().unwrap_or_default();
+        let Some(entry) = self.find_loaded_child_entry(&parent, name) else {
+            return false;
+        };
+        self.select_only(path.clone(), entry);
+        true
+    }
+
+    pub fn restore_selection_paths(&mut self, paths: &[VirtualPath]) -> usize {
+        let entries = paths
+            .iter()
+            .filter_map(|path| self.resolve_selection_entry(path))
+            .collect::<Vec<_>>();
+        let count = entries.len();
+        if count > 0 {
+            self.restore_selection(&entries);
+        }
+        count
+    }
+
+    fn resolve_selection_entry(&self, path: &VirtualPath) -> Option<SelectedEntry> {
+        let name = path.file_name()?;
+        let parent = path.parent().unwrap_or_default();
+        let entry = self.find_loaded_child_entry(&parent, name)?;
+        Some(SelectedEntry {
+            path: path.clone(),
+            entry,
+        })
+    }
+
     #[must_use]
     pub fn show_only_supported_items(&self) -> bool {
         self.show_only_supported_items
@@ -463,6 +509,7 @@ impl BackupTreeState {
         path: &VirtualPath,
         result: Result<Vec<DirectoryEntry>, String>,
     ) {
+        self.loading_directories.remove(&path.render());
         let load_state = match result {
             Ok(entries) => DirectoryLoadState::Loaded(entries),
             Err(error) => DirectoryLoadState::Failed(error),
@@ -476,7 +523,8 @@ impl BackupTreeState {
             return None;
         }
         let parent = path.parent().unwrap_or_default();
-        let DirectoryLoadState::Loaded(entries) = self.loaded_directories.get(&parent.render())? else {
+        let DirectoryLoadState::Loaded(entries) = self.loaded_directories.get(&parent.render())?
+        else {
             return None;
         };
         let total_size = entries.iter().map(|sibling| sibling.size).sum::<u64>();
@@ -513,50 +561,175 @@ impl BackupTreeState {
         self.expanded_paths.iter().cloned().collect()
     }
 
+    pub fn prepare_async_restore(&mut self, expanded_paths: &[String], scroll_offset_y: f32) {
+        self.expanded_paths.clear();
+        self.loading_directories.clear();
+        self.auto_expand_pending_paths = expanded_paths
+            .iter()
+            .map(|path| path.trim_matches('/'))
+            .filter(|path| !path.is_empty())
+            .map(|path| format!("/{path}"))
+            .collect();
+        self.scroll_offset_y = scroll_offset_y.max(0.0);
+    }
+
+    pub fn mark_directory_loading(&mut self, path: &VirtualPath) {
+        let key = path.render();
+        self.expanded_paths.insert(key.clone());
+        self.loading_directories.insert(key);
+    }
+
+    pub fn mark_directory_restored(&mut self, path: &VirtualPath) {
+        let key = path.render();
+        self.expanded_paths.insert(key.clone());
+        self.loading_directories.remove(&key);
+        self.auto_expand_pending_paths.remove(&key);
+    }
+
+    pub fn mark_directory_restore_failed(&mut self, path: &VirtualPath) {
+        let key = path.render();
+        self.expanded_paths.insert(key.clone());
+        self.loading_directories.remove(&key);
+        self.auto_expand_pending_paths.remove(&key);
+    }
+
+    pub fn finish_async_restore(&mut self) {
+        self.loading_directories.clear();
+    }
+
+    #[must_use]
+    pub fn is_auto_expand_pending(&self, path: &VirtualPath) -> bool {
+        self.auto_expand_pending_paths.contains(&path.render())
+    }
+
+    #[must_use]
+    pub fn is_directory_loading(&self, path: &VirtualPath) -> bool {
+        self.loading_directories.contains(&path.render())
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "synchronous restore helper remains for tests")
+    )]
     pub fn restore_persisted_view(
         &mut self,
         archive: &BackupArchive,
         expanded_paths: &[String],
         scroll_offset_y: f32,
     ) {
-        self.restore_persisted_view_with(expanded_paths, scroll_offset_y, |path| {
-            archive.list_directory(path)
+        let _span = info_span!(
+            "restore_backup_tree_persisted_view",
+            expanded_path_count = expanded_paths.len(),
+            scroll_offset_y
+        )
+        .entered();
+        self.expanded_paths.clear();
+        self.scroll_offset_y = scroll_offset_y.max(0.0);
+        let root = VirtualPath::default();
+        info_span!("restore_backup_tree_root_directory").in_scope(|| {
+            self.ensure_loaded_with(&root, |path| archive.list_directory(path));
+        });
+
+        let mut sorted_paths = expanded_paths.to_vec();
+        info_span!("sort_persisted_expanded_paths").in_scope(|| {
+            sorted_paths.sort_by_key(|path| path.matches('/').count());
+        });
+
+        info_span!(
+            "restore_expanded_tree_paths",
+            path_count = sorted_paths.len()
+        )
+        .in_scope(|| {
+            for rendered_path in sorted_paths {
+                let trimmed = rendered_path.trim_matches('/');
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                let mut current = VirtualPath::default();
+                for component in trimmed.split('/') {
+                    if component.is_empty() {
+                        continue;
+                    }
+
+                    let Some(child_entry) = self.find_loaded_child_entry(&current, component)
+                    else {
+                        break;
+                    };
+                    let Ok(next) = current.resolve(component) else {
+                        break;
+                    };
+                    self.expanded_paths.insert(next.render());
+
+                    if !self.loaded_directories.contains_key(&next.render()) {
+                        if current == root || child_entry.name_id().is_none() {
+                            self.ensure_loaded_with(&next, |path| archive.list_directory(path));
+                        } else {
+                            self.ensure_loaded_with(&next, |_| {
+                                archive.list_directory_from_entry(&next, &child_entry)
+                            });
+                        }
+                    }
+
+                    current = next;
+                }
+            }
         });
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "synchronous restore helper remains for tests")
+    )]
     pub fn restore_persisted_view_with(
         &mut self,
         expanded_paths: &[String],
         scroll_offset_y: f32,
         loader: impl Fn(&VirtualPath) -> eyre::Result<Vec<DirectoryEntry>>,
     ) {
+        let _span = info_span!(
+            "restore_backup_tree_persisted_view_with",
+            expanded_path_count = expanded_paths.len(),
+            scroll_offset_y
+        )
+        .entered();
         self.expanded_paths.clear();
         self.scroll_offset_y = scroll_offset_y.max(0.0);
         let root = VirtualPath::default();
-        self.ensure_loaded_with(&root, &loader);
+        info_span!("restore_backup_tree_root_directory").in_scope(|| {
+            self.ensure_loaded_with(&root, &loader);
+        });
 
         let mut sorted_paths = expanded_paths.to_vec();
-        sorted_paths.sort_by_key(|path| path.matches('/').count());
+        info_span!("sort_persisted_expanded_paths").in_scope(|| {
+            sorted_paths.sort_by_key(|path| path.matches('/').count());
+        });
 
-        for rendered_path in sorted_paths {
-            let trimmed = rendered_path.trim_matches('/');
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let mut current = VirtualPath::default();
-            for component in trimmed.split('/') {
-                if component.is_empty() {
+        info_span!(
+            "restore_expanded_tree_paths",
+            path_count = sorted_paths.len()
+        )
+        .in_scope(|| {
+            for rendered_path in sorted_paths {
+                let trimmed = rendered_path.trim_matches('/');
+                if trimmed.is_empty() {
                     continue;
                 }
-                self.ensure_loaded_with(&current, &loader);
-                let Ok(next) = current.resolve(component) else {
-                    break;
-                };
-                self.expanded_paths.insert(next.render());
-                current = next;
+
+                let mut current = VirtualPath::default();
+                for component in trimmed.split('/') {
+                    if component.is_empty() {
+                        continue;
+                    }
+                    self.ensure_loaded_with(&current, &loader);
+                    let Ok(next) = current.resolve(component) else {
+                        break;
+                    };
+                    self.expanded_paths.insert(next.render());
+                    current = next;
+                }
             }
-        }
+        });
     }
 
     #[must_use]
@@ -566,6 +739,31 @@ impl BackupTreeState {
 
     pub fn set_scroll_offset_y(&mut self, scroll_offset_y: f32) {
         self.scroll_offset_y = scroll_offset_y.max(0.0);
+    }
+
+    fn find_loaded_child_entry(
+        &self,
+        parent: &VirtualPath,
+        child_name: &str,
+    ) -> Option<DirectoryEntry> {
+        let DirectoryLoadState::Loaded(entries) = self.loaded_directories.get(&parent.render())?
+        else {
+            return None;
+        };
+
+        if let Some(entry) = entries.iter().find(|entry| entry.name == child_name) {
+            return Some(entry.clone());
+        }
+
+        let mut case_insensitive_matches = entries
+            .iter()
+            .filter(|entry| entry.name.eq_ignore_ascii_case(child_name));
+        let first_match = case_insensitive_matches.next()?.clone();
+        if case_insensitive_matches.next().is_some() {
+            return None;
+        }
+
+        Some(first_match)
     }
 
     #[must_use]
@@ -870,10 +1068,7 @@ mod tests {
     fn backup_tree_state_restores_expanded_paths_and_scroll() {
         let mut state = BackupTreeState::default();
         state.restore_persisted_view_with(
-            &[
-                "/photos".to_string(),
-                "/photos/trip".to_string(),
-            ],
+            &["/photos".to_string(), "/photos/trip".to_string()],
             128.0,
             |path| match path.render().as_str() {
                 "/" => Ok(vec![directory_entry("photos", EntryKind::Directory)]),
@@ -883,17 +1078,81 @@ mod tests {
             },
         );
 
-        assert!(state.is_expanded(
-            &VirtualPath::default()
-                .resolve("/photos")
-                .expect("photos should resolve")
-        ));
-        assert!(state.is_expanded(
-            &VirtualPath::default()
-                .resolve("/photos/trip")
-                .expect("trip should resolve")
-        ));
+        assert!(
+            state.is_expanded(
+                &VirtualPath::default()
+                    .resolve("/photos")
+                    .expect("photos should resolve")
+            )
+        );
+        assert!(
+            state.is_expanded(
+                &VirtualPath::default()
+                    .resolve("/photos/trip")
+                    .expect("trip should resolve")
+            )
+        );
         assert_eq!(state.scroll_offset_y(), 128.0);
+    }
+
+    #[test]
+    fn backup_tree_state_restores_selection_once_parent_is_loaded() {
+        let root = VirtualPath::default();
+        let photos = root.resolve("/photos").expect("photos should resolve");
+        let selected = photos.resolve("trip.jpg").expect("trip.jpg should resolve");
+        let mut state = BackupTreeState::default();
+
+        assert!(!state.try_restore_selection_path(&selected));
+
+        state.ensure_loaded_with(&root, |_| {
+            Ok(vec![directory_entry("photos", EntryKind::Directory)])
+        });
+        state.apply_directory_load_result(
+            &photos,
+            Ok(vec![directory_entry("trip.jpg", EntryKind::File)]),
+        );
+
+        assert!(state.try_restore_selection_path(&selected));
+        assert_eq!(
+            state
+                .most_recently_selected_entry()
+                .expect("selection should be restored")
+                .path()
+                .render(),
+            "/photos/trip.jpg"
+        );
+    }
+
+    #[test]
+    fn backup_tree_state_restores_multiple_selection_paths_when_available() {
+        let root = VirtualPath::default();
+        let photos = root.resolve("/photos").expect("photos should resolve");
+        let first = photos.resolve("trip.jpg").expect("trip.jpg should resolve");
+        let second = photos
+            .resolve("cover.jpg")
+            .expect("cover.jpg should resolve");
+        let mut state = BackupTreeState::default();
+
+        state.ensure_loaded_with(&root, |_| {
+            Ok(vec![directory_entry("photos", EntryKind::Directory)])
+        });
+        state.apply_directory_load_result(
+            &photos,
+            Ok(vec![
+                directory_entry("trip.jpg", EntryKind::File),
+                directory_entry("cover.jpg", EntryKind::File),
+            ]),
+        );
+
+        assert_eq!(state.restore_selection_paths(&[first, second]), 2);
+        assert_eq!(
+            state
+                .selected_entries()
+                .into_iter()
+                .map(|entry| entry.path().render())
+                .collect::<Vec<_>>(),
+            ["/photos/trip.jpg", "/photos/cover.jpg"]
+        );
     }
 
     fn directory_entry(name: &str, kind: EntryKind) -> DirectoryEntry {

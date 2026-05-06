@@ -19,6 +19,7 @@ use std::io::BufWriter;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use tracing::info_span;
 
 const PROJECT_CONFIG_FILE: &str = "project.json";
 const PROJECT_EVENTS_FILE: &str = "events.ndjson";
@@ -28,6 +29,9 @@ const PROJECT_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_PREVIEW_CACHE_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_DECOMPRESSION_CONCURRENCY_LIMIT: usize = 2;
 const DEFAULT_MAX_RECENT_PROJECTS: usize = 20;
+
+pub const BACKUP_TREE_VIEW_ID: &str = "tree";
+pub const INDICATED_ITEMS_VIEW_ID: &str = "indicated";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct AnnicurationProjectConfig {
@@ -46,8 +50,11 @@ pub struct AnnicurationProjectConfig {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct AnnicurationProjectUiState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backup_tree_expanded_paths: Vec<String>,
     pub backup_tree_scroll_offset_px: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_tree_selected_path: Option<String>,
     pub panel_layout: Option<AnnicurationPanelLayoutNode>,
 }
 
@@ -140,6 +147,21 @@ pub enum ProjectEvent {
         output_path: PathBuf,
         error: String,
     },
+    TreeViewExpanded {
+        occurred_at: String,
+        view_id: String,
+        virtual_path: String,
+    },
+    TreeViewCollapsed {
+        occurred_at: String,
+        view_id: String,
+        virtual_path: String,
+    },
+    TreeSelectionChanged {
+        occurred_at: String,
+        view_id: String,
+        selected_virtual_paths: Vec<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +175,19 @@ pub enum IndicationPolarity {
 pub struct EventProjection {
     latest_indications: BTreeMap<String, BTreeMap<String, ProjectedIndication>>,
     events_by_virtual_path: BTreeMap<String, Vec<ProjectEvent>>,
+    tree_views: BTreeMap<String, ProjectedTreeViewState>,
+    latest_tree_selection: Option<ProjectedTreeSelectionState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectedTreeViewState {
+    expanded_paths: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedTreeSelectionState {
+    view_id: String,
+    selected_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,6 +288,7 @@ impl AnnicurationProject {
     /// This function will return an error if the project config or event log is
     /// missing, malformed, or incompatible.
     pub fn open(path: &Path) -> Result<Self> {
+        let _span = info_span!("open_annicuration_project", path = %path.display()).entered();
         let home = canonicalize_existing_dir(path)?;
         let config_path = home.join(PROJECT_CONFIG_FILE);
         let mut config = read_project_config(&config_path)?;
@@ -267,14 +303,17 @@ impl AnnicurationProject {
         create_project_dirs(&home)?;
 
         let events_path = home.join(PROJECT_EVENTS_FILE);
-        let events = read_events(&events_path)?;
-        replay_config_events(&mut config, &events);
-        validate_indication_list(&config.indication_presets)?;
-        validate_indication_list(&config.decompress_indications)?;
-        let mut projection = EventProjection::default();
-        for event in &events {
-            projection.apply(event);
-        }
+        let projection = info_span!("replay_project_events").in_scope(|| {
+            let events = read_events(&events_path)?;
+            replay_config_events(&mut config, &events);
+            validate_indication_list(&config.indication_presets)?;
+            validate_indication_list(&config.decompress_indications)?;
+            let mut projection = EventProjection::default();
+            for event in &events {
+                projection.apply(event);
+            }
+            Ok::<_, eyre::Report>(projection)
+        })?;
         let event_log = EventLog::open(events_path)?;
         Ok(Self {
             home,
@@ -339,27 +378,95 @@ impl AnnicurationProject {
         Ok(canonical)
     }
 
-    pub fn set_backup_tree_view_state(
-        &mut self,
-        expanded_paths: Vec<String>,
-        scroll_offset_px: u32,
-    ) -> Result<bool> {
-        let mut expanded_paths = expanded_paths
-            .into_iter()
-            .filter(|path| path != "/")
-            .collect::<Vec<_>>();
-        expanded_paths.sort();
-        expanded_paths.dedup();
+    pub fn set_backup_tree_scroll_offset_px(&mut self, scroll_offset_px: u32) -> Result<bool> {
+        if self.config.ui_state.backup_tree_scroll_offset_px == scroll_offset_px {
+            return Ok(false);
+        }
 
-        if self.config.ui_state.backup_tree_expanded_paths == expanded_paths
-            && self.config.ui_state.backup_tree_scroll_offset_px == scroll_offset_px
+        self.config.ui_state.backup_tree_scroll_offset_px = scroll_offset_px;
+        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+        Ok(true)
+    }
+
+    pub fn record_tree_view_expanded(
+        &mut self,
+        view_id: &str,
+        virtual_path: &VirtualPath,
+    ) -> Result<bool> {
+        validate_tree_view_id(view_id)?;
+        let rendered_path = virtual_path.render();
+        if rendered_path == "/" {
+            return Ok(false);
+        }
+        if self
+            .projection
+            .tree_view_state(view_id)
+            .is_some_and(|state| state.is_expanded(&rendered_path))
         {
             return Ok(false);
         }
 
-        self.config.ui_state.backup_tree_expanded_paths = expanded_paths;
-        self.config.ui_state.backup_tree_scroll_offset_px = scroll_offset_px;
-        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+        self.append_event(&ProjectEvent::TreeViewExpanded {
+            occurred_at: now_timestamp(),
+            view_id: view_id.to_string(),
+            virtual_path: rendered_path,
+        })?;
+        Ok(true)
+    }
+
+    pub fn record_tree_view_collapsed(
+        &mut self,
+        view_id: &str,
+        virtual_path: &VirtualPath,
+    ) -> Result<bool> {
+        validate_tree_view_id(view_id)?;
+        let rendered_path = virtual_path.render();
+        if rendered_path == "/" {
+            return Ok(false);
+        }
+        if !self
+            .projection
+            .tree_view_state(view_id)
+            .is_some_and(|state| state.is_expanded(&rendered_path))
+        {
+            return Ok(false);
+        }
+
+        self.append_event(&ProjectEvent::TreeViewCollapsed {
+            occurred_at: now_timestamp(),
+            view_id: view_id.to_string(),
+            virtual_path: rendered_path,
+        })?;
+        Ok(true)
+    }
+
+    pub fn record_tree_selection(
+        &mut self,
+        view_id: &str,
+        selected_paths: &[VirtualPath],
+    ) -> Result<bool> {
+        validate_tree_view_id(view_id)?;
+        let selected_virtual_paths = dedup_virtual_path_strings(
+            selected_paths
+                .iter()
+                .map(VirtualPath::render)
+                .collect::<Vec<_>>(),
+        );
+        if self
+            .projection
+            .latest_tree_selection()
+            .is_some_and(|state| {
+                state.view_id() == view_id && state.selected_paths() == selected_virtual_paths
+            })
+        {
+            return Ok(false);
+        }
+
+        self.append_event(&ProjectEvent::TreeSelectionChanged {
+            occurred_at: now_timestamp(),
+            view_id: view_id.to_string(),
+            selected_virtual_paths,
+        })?;
         Ok(true)
     }
 
@@ -397,7 +504,11 @@ impl AnnicurationProject {
     ///
     /// This function will return an error if the new preset name is invalid or if
     /// config/event persistence fails.
-    pub fn rename_indication_preset(&mut self, old_indication: &str, new_indication: &str) -> Result<()> {
+    pub fn rename_indication_preset(
+        &mut self,
+        old_indication: &str,
+        new_indication: &str,
+    ) -> Result<()> {
         validate_indication(new_indication)?;
         let old_normalized = normalize_indication(old_indication);
         let new_normalized = normalize_indication(new_indication);
@@ -601,6 +712,16 @@ impl EventProjection {
             .map_or(&[], Vec::as_slice)
     }
 
+    #[must_use]
+    pub fn tree_view_state(&self, view_id: &str) -> Option<&ProjectedTreeViewState> {
+        self.tree_views.get(view_id)
+    }
+
+    #[must_use]
+    pub fn latest_tree_selection(&self) -> Option<&ProjectedTreeSelectionState> {
+        self.latest_tree_selection.as_ref()
+    }
+
     fn apply(&mut self, event: &ProjectEvent) {
         if let ProjectEvent::IndicationChanged {
             occurred_at,
@@ -643,6 +764,79 @@ impl EventProjection {
                 .or_default()
                 .push(event.clone());
         }
+
+        match event {
+            ProjectEvent::TreeViewExpanded {
+                view_id,
+                virtual_path,
+                ..
+            } => {
+                if virtual_path != "/" {
+                    self.tree_views
+                        .entry(view_id.clone())
+                        .or_default()
+                        .expanded_paths
+                        .insert(virtual_path.clone());
+                }
+            }
+            ProjectEvent::TreeViewCollapsed {
+                view_id,
+                virtual_path,
+                ..
+            } => {
+                if let Some(state) = self.tree_views.get_mut(view_id) {
+                    state.expanded_paths.remove(virtual_path);
+                    if state.expanded_paths.is_empty() {
+                        self.tree_views.remove(view_id);
+                    }
+                }
+            }
+            ProjectEvent::TreeSelectionChanged {
+                view_id,
+                selected_virtual_paths,
+                ..
+            } => {
+                self.latest_tree_selection = Some(ProjectedTreeSelectionState {
+                    view_id: view_id.clone(),
+                    selected_paths: dedup_virtual_path_strings(selected_virtual_paths.clone()),
+                });
+            }
+            ProjectEvent::ProjectCreated { .. }
+            | ProjectEvent::BackupOpened { .. }
+            | ProjectEvent::IndicationPresetAdded { .. }
+            | ProjectEvent::IndicationPresetRemoved { .. }
+            | ProjectEvent::IndicationPresetRenamed { .. }
+            | ProjectEvent::DecompressIndicationAdded { .. }
+            | ProjectEvent::DecompressIndicationRemoved { .. }
+            | ProjectEvent::IndicationChanged { .. }
+            | ProjectEvent::IndicationCleared { .. }
+            | ProjectEvent::EnsureDecompressed { .. }
+            | ProjectEvent::EnsureDecompressedFailed { .. } => {}
+        }
+    }
+}
+
+impl ProjectedTreeViewState {
+    #[must_use]
+    pub fn expanded_paths(&self) -> &BTreeSet<String> {
+        &self.expanded_paths
+    }
+
+    #[must_use]
+    pub fn is_expanded(&self, path: &str) -> bool {
+        self.expanded_paths.contains(path)
+    }
+}
+
+impl ProjectedTreeSelectionState {
+    #[must_use]
+    pub fn view_id(&self) -> &str {
+        &self.view_id
+    }
+
+    #[must_use]
+    pub fn selected_paths(&self) -> &[String] {
+        &self.selected_paths
     }
 }
 
@@ -660,7 +854,10 @@ impl ProjectEvent {
             | Self::IndicationPresetRemoved { .. }
             | Self::IndicationPresetRenamed { .. }
             | Self::DecompressIndicationAdded { .. }
-            | Self::DecompressIndicationRemoved { .. } => None,
+            | Self::DecompressIndicationRemoved { .. }
+            | Self::TreeViewExpanded { .. }
+            | Self::TreeViewCollapsed { .. }
+            | Self::TreeSelectionChanged { .. } => None,
         }
     }
 }
@@ -898,7 +1095,8 @@ pub fn ensure_decompressed_output_cancellable(
         std::fs::create_dir_all(parent)
             .wrap_err_with(|| format!("Failed to create {}", parent.display()))?;
     }
-    let bytes = archive.read_virtual_file_bytes_cancellable(&request.virtual_path, should_cancel)?;
+    let bytes =
+        archive.read_virtual_file_bytes_cancellable(&request.virtual_path, should_cancel)?;
     std::fs::write(&request.output_path, &bytes)
         .wrap_err_with(|| format!("Failed to write {}", request.output_path.display()))?;
     Ok(EnsureDecompressedOutcome {
@@ -974,20 +1172,18 @@ fn replay_config_events(config: &mut AnnicurationProjectConfig, events: &[Projec
                 }
             }
             ProjectEvent::IndicationPresetRemoved { indication, .. } => {
-                config
-                    .indication_presets
-                    .retain(|existing| normalize_indication(existing) != normalize_indication(indication));
+                config.indication_presets.retain(|existing| {
+                    normalize_indication(existing) != normalize_indication(indication)
+                });
             }
             ProjectEvent::IndicationPresetRenamed {
                 old_indication,
                 new_indication,
                 ..
             } => {
-                if let Some(existing) = config
-                    .indication_presets
-                    .iter_mut()
-                    .find(|existing| normalize_indication(existing) == normalize_indication(old_indication))
-                {
+                if let Some(existing) = config.indication_presets.iter_mut().find(|existing| {
+                    normalize_indication(existing) == normalize_indication(old_indication)
+                }) {
                     *existing = new_indication.clone();
                 }
                 for configured in &mut config.decompress_indications {
@@ -1002,18 +1198,41 @@ fn replay_config_events(config: &mut AnnicurationProjectConfig, events: &[Projec
                 }
             }
             ProjectEvent::DecompressIndicationRemoved { indication, .. } => {
-                config
-                    .decompress_indications
-                    .retain(|existing| normalize_indication(existing) != normalize_indication(indication));
+                config.decompress_indications.retain(|existing| {
+                    normalize_indication(existing) != normalize_indication(indication)
+                });
             }
             ProjectEvent::ProjectCreated { .. }
             | ProjectEvent::BackupOpened { .. }
             | ProjectEvent::IndicationChanged { .. }
             | ProjectEvent::IndicationCleared { .. }
             | ProjectEvent::EnsureDecompressed { .. }
-            | ProjectEvent::EnsureDecompressedFailed { .. } => {}
+            | ProjectEvent::EnsureDecompressedFailed { .. }
+            | ProjectEvent::TreeViewExpanded { .. }
+            | ProjectEvent::TreeViewCollapsed { .. }
+            | ProjectEvent::TreeSelectionChanged { .. } => {}
         }
     }
+}
+
+fn validate_tree_view_id(view_id: &str) -> Result<()> {
+    ensure!(!view_id.trim().is_empty(), "Tree view id cannot be empty");
+    ensure!(view_id == view_id.trim(), "Tree view id cannot be padded");
+    Ok(())
+}
+
+fn dedup_virtual_path_strings(paths: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::new();
+    for path in paths {
+        if path == "/" {
+            continue;
+        }
+        if seen.insert(path.clone()) {
+            deduped.push(path);
+        }
+    }
+    deduped
 }
 
 fn read_events(path: &Path) -> Result<Vec<ProjectEvent>> {
@@ -1173,14 +1392,23 @@ mod tests {
                 &backup_path,
             )
             .expect("indication write should work");
-        assert_eq!(project.missing_decompression_requests(&BTreeSet::new()).len(), 1);
+        assert_eq!(
+            project
+                .missing_decompression_requests(&BTreeSet::new())
+                .len(),
+            1
+        );
 
         project
             .remove_decompress_indication("keep")
             .expect("remove should work");
         let reopened = AnnicurationProject::open(&project_path).expect("reopen should work");
         assert!(reopened.config().decompress_indications.is_empty());
-        assert!(reopened.missing_decompression_requests(&BTreeSet::new()).is_empty());
+        assert!(
+            reopened
+                .missing_decompression_requests(&BTreeSet::new())
+                .is_empty()
+        );
 
         let mut reopened = reopened;
         reopened
@@ -1190,33 +1418,69 @@ mod tests {
             AnnicurationProject::open(&project_path).expect("second reopen should work");
         assert_eq!(reopened_again.config().decompress_indications, ["keep"]);
         assert_eq!(
-            reopened_again.missing_decompression_requests(&BTreeSet::new()).len(),
+            reopened_again
+                .missing_decompression_requests(&BTreeSet::new())
+                .len(),
             1
         );
     }
 
     #[test]
-    fn reopening_project_restores_backup_tree_ui_state() {
+    fn reopening_project_replays_backup_tree_ui_state_events() {
         let dir = tempdir().expect("tempdir should work");
         let project_path = dir.path().join("project");
         std::fs::create_dir(&project_path).expect("project dir should create");
 
-        let mut project = AnnicurationProject::create(&project_path).expect("project create should work");
-        let changed = project
-            .set_backup_tree_view_state(
-                vec!["/photos".to_string(), "/photos/trip".to_string()],
-                144,
-            )
-            .expect("ui state write should work");
+        let mut project =
+            AnnicurationProject::create(&project_path).expect("project create should work");
+        let photos = VirtualPath::default()
+            .resolve("/photos")
+            .expect("photos should resolve");
+        let trip = photos.resolve("trip").expect("trip should resolve");
+        let selected = trip.resolve("pic.jpg").expect("pic should resolve");
 
-        assert!(changed);
+        assert!(
+            project
+                .record_tree_view_expanded(BACKUP_TREE_VIEW_ID, &photos)
+                .expect("expand event should persist")
+        );
+        assert!(
+            project
+                .record_tree_view_expanded(BACKUP_TREE_VIEW_ID, &trip)
+                .expect("expand event should persist")
+        );
+        assert!(
+            project
+                .record_tree_selection(INDICATED_ITEMS_VIEW_ID, &[selected])
+                .expect("selection event should persist")
+        );
+        assert!(
+            project
+                .set_backup_tree_scroll_offset_px(144)
+                .expect("scroll offset write should work")
+        );
 
         let reopened = AnnicurationProject::open(&project_path).expect("reopen should work");
+        let tree_state = reopened
+            .projection()
+            .tree_view_state(BACKUP_TREE_VIEW_ID)
+            .expect("backup tree state should replay");
+        let selection_state = reopened
+            .projection()
+            .latest_tree_selection()
+            .expect("selection state should replay");
+
         assert_eq!(
-            reopened.config().ui_state.backup_tree_expanded_paths,
+            tree_state
+                .expanded_paths()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
             ["/photos", "/photos/trip"]
         );
         assert_eq!(reopened.config().ui_state.backup_tree_scroll_offset_px, 144);
+        assert_eq!(selection_state.view_id(), INDICATED_ITEMS_VIEW_ID);
+        assert_eq!(selection_state.selected_paths(), ["/photos/trip/pic.jpg"]);
     }
 
     #[test]
@@ -1225,7 +1489,8 @@ mod tests {
         let project_path = dir.path().join("project");
         std::fs::create_dir(&project_path).expect("project dir should create");
 
-        let mut project = AnnicurationProject::create(&project_path).expect("project create should work");
+        let mut project =
+            AnnicurationProject::create(&project_path).expect("project create should work");
         let changed = project
             .set_panel_layout(Some(AnnicurationPanelLayoutNode {
                 variant: "container".to_string(),
@@ -1283,7 +1548,8 @@ mod tests {
         std::fs::create_dir(&project_path).expect("project dir should create");
         std::fs::write(&backup_path, "bkpi").expect("backup placeholder should write");
 
-        let mut project = AnnicurationProject::create(&project_path).expect("project create should work");
+        let mut project =
+            AnnicurationProject::create(&project_path).expect("project create should work");
         let virtual_path = VirtualPath::default()
             .resolve("/album")
             .expect("path should parse");
@@ -1304,7 +1570,13 @@ mod tests {
             .expect("clear should work");
 
         let reopened = AnnicurationProject::open(&project_path).expect("reopen should work");
-        assert!(reopened.config().indication_presets.iter().any(|preset| preset == "archive"));
+        assert!(
+            reopened
+                .config()
+                .indication_presets
+                .iter()
+                .any(|preset| preset == "archive")
+        );
         assert!(
             reopened
                 .projection()

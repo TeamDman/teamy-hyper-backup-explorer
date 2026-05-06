@@ -851,12 +851,15 @@ pub fn explain_chunk_ref_resolution(
     if let Some(resolved) = parse_segmented_aux_direct_descriptor(&first_level)
         .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
     {
-        parts.push(format_resolved_branch("first.segmented_aux_direct", &resolved));
+        parts.push(format_resolved_branch(
+            "first.segmented_aux_direct",
+            &resolved,
+        ));
         return Ok(parts.join(" | "));
     }
 
-    if let Some(resolved) =
-        parse_standard_descriptor(&first_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+    if let Some(resolved) = parse_standard_descriptor(&first_level)
+        .and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
     {
         parts.push(format_resolved_branch("first.standard", &resolved));
         return Ok(parts.join(" | "));
@@ -872,20 +875,22 @@ pub fn explain_chunk_ref_resolution(
     if let Some(resolved) = parse_prefixed_direct_descriptor_run_layout(&first_level)
         .and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
     {
-        parts.push(format_resolved_branch("first.prefixed_direct_run", &resolved));
+        parts.push(format_resolved_branch(
+            "first.prefixed_direct_run",
+            &resolved,
+        ));
         return Ok(parts.join(" | "));
     }
 
-    if let Some(resolved) =
-        parse_aux_second_level_layout_d(&first_level)
-            .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
+    if let Some(resolved) = parse_aux_second_level_layout_d(&first_level)
+        .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
     {
         parts.push(format_resolved_branch("first.layout_d", &resolved));
         return Ok(parts.join(" | "));
     }
 
-    if let Some(resolved) =
-        parse_aux_second_level_layout_e(&first_level).and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
+    if let Some(resolved) = parse_aux_second_level_layout_e(&first_level)
+        .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
     {
         parts.push(format_resolved_branch("first.layout_e", &resolved));
         return Ok(parts.join(" | "));
@@ -899,12 +904,15 @@ pub fn explain_chunk_ref_resolution(
         if let Some(resolved) = parse_segmented_aux_direct_descriptor(&second_level)
             .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
         {
-            parts.push(format_resolved_branch("second.segmented_aux_direct", &resolved));
+            parts.push(format_resolved_branch(
+                "second.segmented_aux_direct",
+                &resolved,
+            ));
             return Ok(parts.join(" | "));
         }
 
-        if let Some(resolved) =
-            parse_standard_descriptor(&second_level).and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
+        if let Some(resolved) = parse_standard_descriptor(&second_level)
+            .and_then(|candidate| resolve_bucket_entry(bucket_data_dir, candidate))
         {
             parts.push(format_resolved_branch("second.standard", &resolved));
             return Ok(parts.join(" | "));
@@ -915,9 +923,7 @@ pub fn explain_chunk_ref_resolution(
         {
             parts.push(format!(
                 "resolved_by=second.layout_f_skip bucket={} index_off=0x{:X} flags=0x{:02X}",
-                candidate.0,
-                candidate.1,
-                candidate.2,
+                candidate.0, candidate.1, candidate.2,
             ));
             return Ok(parts.join(" | "));
         }
@@ -929,8 +935,8 @@ pub fn explain_chunk_ref_resolution(
             return Ok(parts.join(" | "));
         }
 
-        if let Some(resolved) =
-            parse_aux_second_level_layout_e(&second_level).and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
+        if let Some(resolved) = parse_aux_second_level_layout_e(&second_level)
+            .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
         {
             parts.push(format_resolved_branch("second.layout_e", &resolved));
             return Ok(parts.join(" | "));
@@ -1071,7 +1077,9 @@ fn parse_aux_second_level_layout_e(raw: &[u8]) -> Option<BucketEntryCandidate> {
     {
         let bucket_id = u32::from(raw[13]);
         let packed_cursor = u32::from_be_bytes([0, raw[14], raw[15], raw[16]]);
-        if let Some(cursor_base) = bucket_id.checked_add(4).and_then(|value| value.checked_shl(16))
+        if let Some(cursor_base) = bucket_id
+            .checked_add(4)
+            .and_then(|value| value.checked_shl(16))
         {
             let cursor_base = cursor_base | 0x1720;
             if let Some(bucket_index_offset) = packed_cursor
@@ -1312,6 +1320,7 @@ mod tests {
     use super::ChunkRefResolution;
     use super::ContinuationEntryEncoding;
     use super::FileChunkContinuation;
+    use super::detect_continuation_entry_encoding;
     use super::is_supported_file_chunk_kind;
     use super::layout_d_record_trailer_crc32;
     use super::parse_aux_direct_descriptor;
@@ -1326,7 +1335,6 @@ mod tests {
     use super::parse_segmented_aux_direct_descriptor;
     use super::read_continuation_chunk_ref;
     use super::read_continuation_chunk_ref_entry;
-    use super::detect_continuation_entry_encoding;
     use super::resolve_aux_chunk_ref;
     use super::resolve_chunk_ref;
     use md5::Digest;
@@ -1503,8 +1511,7 @@ mod tests {
         bucket1_index_bytes[0x1D524..0x1D528].copy_from_slice(&0_u32.to_be_bytes());
         bucket1_index_bytes[0x1D528..0x1D52C].copy_from_slice(&4_u32.to_be_bytes());
         bucket1_index_bytes[0x1D52C..0x1D53C].copy_from_slice(&correct_checksum);
-        let correct_trailer =
-            layout_d_record_trailer_crc32(&bucket1_index_bytes[0x1D520..0x1D53C]);
+        let correct_trailer = layout_d_record_trailer_crc32(&bucket1_index_bytes[0x1D520..0x1D53C]);
         bucket1_index_bytes[0x1D53C..0x1D540].copy_from_slice(&correct_trailer.to_be_bytes());
         std::fs::write(bucket_segment1_dir.join("20.index"), bucket1_index_bytes)
             .expect("segment 1 index should write");
@@ -1520,16 +1527,19 @@ mod tests {
         assert_eq!(resolved.index_entry.chunk_size, 4);
         assert_eq!(resolved.index_entry.original_size, 4);
         assert_eq!(resolved.index_entry.bucket_offset, 0);
-        assert_eq!(resolved.index_entry.checksum, <[u8; 16]>::from(correct_checksum));
+        assert_eq!(
+            resolved.index_entry.checksum,
+            <[u8; 16]>::from(correct_checksum)
+        );
         assert_eq!(resolved.index_entry.trailer, Some(correct_trailer));
     }
 
     #[test]
     fn layout_d_live_0x2a_record_trailer_is_crc32_of_first_28_bytes() {
         let record = [
-            0x00, 0x00, 0x1C, 0x0C, 0x01, 0xDB, 0x7F, 0xEF, 0x00, 0x00, 0x1C, 0x0C, 0xC6,
-            0x81, 0xA4, 0xB4, 0xA0, 0x27, 0xA9, 0x76, 0x8F, 0x18, 0xA3, 0xCA, 0x2D, 0x17,
-            0x8F, 0xF6, 0x51, 0x24, 0xB9, 0x1D,
+            0x00, 0x00, 0x1C, 0x0C, 0x01, 0xDB, 0x7F, 0xEF, 0x00, 0x00, 0x1C, 0x0C, 0xC6, 0x81,
+            0xA4, 0xB4, 0xA0, 0x27, 0xA9, 0x76, 0x8F, 0x18, 0xA3, 0xCA, 0x2D, 0x17, 0x8F, 0xF6,
+            0x51, 0x24, 0xB9, 0x1D,
         ];
 
         assert_eq!(
@@ -1551,9 +1561,9 @@ mod tests {
         first_level[0] = 0x01;
         first_level[5..9].copy_from_slice(&64_u32.to_be_bytes());
         let second_level = [
-            0x00, 0x00, 0x00, 0x01, 0x08, 0xB2, 0x38, 0xEB, 0x00, 0x00, 0x00, 0x14, 0x2A,
-            0x00, 0x01, 0xD5, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x08, 0xB2, 0x38, 0xEB, 0x00, 0x00, 0x00, 0x14, 0x2A, 0x00,
+            0x01, 0xD5, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
         ];
         let mut chunk_index_bytes = vec![0_u8; 64 + second_level.len()];
         chunk_index_bytes[..first_level.len()].copy_from_slice(&first_level);
@@ -1562,9 +1572,9 @@ mod tests {
             .expect("chunk index shard should write");
 
         let live_record = [
-            0x00, 0x00, 0x1C, 0x0C, 0x01, 0xDB, 0x7F, 0xEF, 0x00, 0x00, 0x1C, 0x0C, 0xC6,
-            0x81, 0xA4, 0xB4, 0xA0, 0x27, 0xA9, 0x76, 0x8F, 0x18, 0xA3, 0xCA, 0x2D, 0x17,
-            0x8F, 0xF6, 0x51, 0x24, 0xB9, 0x1D,
+            0x00, 0x00, 0x1C, 0x0C, 0x01, 0xDB, 0x7F, 0xEF, 0x00, 0x00, 0x1C, 0x0C, 0xC6, 0x81,
+            0xA4, 0xB4, 0xA0, 0x27, 0xA9, 0x76, 0x8F, 0x18, 0xA3, 0xCA, 0x2D, 0x17, 0x8F, 0xF6,
+            0x51, 0x24, 0xB9, 0x1D,
         ];
         let mut bucket_index_bytes = vec![0_u8; 0x1D520 + live_record.len()];
         bucket_index_bytes[0x1D520..(0x1D520 + live_record.len())].copy_from_slice(&live_record);
@@ -1665,8 +1675,7 @@ mod tests {
         bucket1_index_bytes[0x301E4..0x301E8].copy_from_slice(&0_u32.to_be_bytes());
         bucket1_index_bytes[0x301E8..0x301EC].copy_from_slice(&15_u32.to_be_bytes());
         bucket1_index_bytes[0x301EC..0x301FC].copy_from_slice(&correct_checksum);
-        let correct_trailer =
-            layout_d_record_trailer_crc32(&bucket1_index_bytes[0x301E0..0x301FC]);
+        let correct_trailer = layout_d_record_trailer_crc32(&bucket1_index_bytes[0x301E0..0x301FC]);
         bucket1_index_bytes[0x301FC..0x30200].copy_from_slice(&correct_trailer.to_be_bytes());
         std::fs::write(bucket_segment1_dir.join("24.index"), bucket1_index_bytes)
             .expect("segment 1 index should write");
@@ -1682,7 +1691,10 @@ mod tests {
         assert_eq!(resolved.index_entry.chunk_size, 15);
         assert_eq!(resolved.index_entry.original_size, 15);
         assert_eq!(resolved.index_entry.bucket_offset, 0);
-        assert_eq!(resolved.index_entry.checksum, <[u8; 16]>::from(correct_checksum));
+        assert_eq!(
+            resolved.index_entry.checksum,
+            <[u8; 16]>::from(correct_checksum)
+        );
         assert_eq!(resolved.index_entry.trailer, Some(correct_trailer));
     }
 
@@ -1699,9 +1711,9 @@ mod tests {
         first_level[0] = 0x01;
         first_level[5..9].copy_from_slice(&64_u32.to_be_bytes());
         let second_level = [
-            0x00, 0x00, 0x00, 0x01, 0xF1, 0x59, 0x95, 0x26, 0x00, 0x00, 0x00, 0x18, 0xD5,
-            0x00, 0x03, 0x1F, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0xF1, 0x59, 0x95, 0x26, 0x00, 0x00, 0x00, 0x18, 0xD5, 0x00,
+            0x03, 0x1F, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
         ];
         let mut chunk_index_bytes = vec![0_u8; 64 + second_level.len()];
         chunk_index_bytes[..first_level.len()].copy_from_slice(&first_level);
@@ -1739,8 +1751,14 @@ mod tests {
         assert_eq!(resolved.bucket_id, 25);
         assert_eq!(resolved.flags, 0xD5);
         assert_eq!(resolved.index_entry.bucket_offset, 0);
-        assert_eq!(resolved.index_entry.chunk_size, u32::try_from(payload.len()).expect("len fits u32"));
-        assert_eq!(resolved.index_entry.original_size, u32::try_from(payload.len()).expect("len fits u32"));
+        assert_eq!(
+            resolved.index_entry.chunk_size,
+            u32::try_from(payload.len()).expect("len fits u32")
+        );
+        assert_eq!(
+            resolved.index_entry.original_size,
+            u32::try_from(payload.len()).expect("len fits u32")
+        );
         assert_eq!(resolved.index_entry.checksum, <[u8; 16]>::from(checksum));
         assert_eq!(resolved.index_entry.trailer, Some(trailer));
     }
@@ -1748,9 +1766,9 @@ mod tests {
     #[test]
     fn layout_d_live_0x6a_record_trailer_is_crc32_of_first_28_bytes() {
         let record = [
-            0x00, 0x00, 0x22, 0x52, 0x03, 0x04, 0x98, 0x29, 0x00, 0x00, 0x22, 0x52, 0x7E,
-            0x92, 0x93, 0x74, 0x82, 0xBD, 0x77, 0xA9, 0x35, 0x83, 0x26, 0x72, 0x99, 0xF5,
-            0xDF, 0xEF, 0x1C, 0x8C, 0xF1, 0xE6,
+            0x00, 0x00, 0x22, 0x52, 0x03, 0x04, 0x98, 0x29, 0x00, 0x00, 0x22, 0x52, 0x7E, 0x92,
+            0x93, 0x74, 0x82, 0xBD, 0x77, 0xA9, 0x35, 0x83, 0x26, 0x72, 0x99, 0xF5, 0xDF, 0xEF,
+            0x1C, 0x8C, 0xF1, 0xE6,
         ];
 
         assert_eq!(
@@ -1836,8 +1854,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_aux_second_level_layout_e_segment_swizzled_variant_cursor_advances_by_32_byte_records(
-    ) {
+    fn parses_aux_second_level_layout_e_segment_swizzled_variant_cursor_advances_by_32_byte_records()
+     {
         let raw = [
             0x00, 0x00, 0x00, 0x01, 0x8D, 0xD3, 0x76, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x00, 0x39,
             0x0F, 0xA5, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1917,7 +1935,10 @@ mod tests {
         assert_eq!(resolved.index_entry.chunk_size, 5);
         assert_eq!(resolved.index_entry.original_size, 5);
         assert_eq!(resolved.index_entry.bucket_offset, 0);
-        assert_eq!(resolved.index_entry.checksum, <[u8; 16]>::from(correct_checksum));
+        assert_eq!(
+            resolved.index_entry.checksum,
+            <[u8; 16]>::from(correct_checksum)
+        );
         assert_eq!(resolved.index_entry.trailer, Some(0x3333_4444));
     }
 
@@ -2021,15 +2042,18 @@ mod tests {
         std::fs::write(
             &shard,
             [
-                0x5B, 0xC4, 0xE8, 0xF3, 0x00, 0x00, 0x00, 0x02, 0x5B, 0xC4, 0xE9, 0x10, 0x00,
-                0x00, 0x00, 0x02,
+                0x5B, 0xC4, 0xE8, 0xF3, 0x00, 0x00, 0x00, 0x02, 0x5B, 0xC4, 0xE9, 0x10, 0x00, 0x00,
+                0x00, 0x02,
             ],
         )
         .expect("shard should write");
 
         let encoding =
             detect_continuation_entry_encoding(temp_dir.path(), 0).expect("encoding should detect");
-        assert_eq!(encoding, ContinuationEntryEncoding::BigEndianU32WithTrailingTwo);
+        assert_eq!(
+            encoding,
+            ContinuationEntryEncoding::BigEndianU32WithTrailingTwo
+        );
     }
 
     #[test]

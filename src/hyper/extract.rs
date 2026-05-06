@@ -1,5 +1,5 @@
-use crate::hyper::archive::BackupArchive;
 use crate::hyper::BucketIndexEntry;
+use crate::hyper::archive::BackupArchive;
 use crate::hyper::index::ChunkRefResolution;
 use crate::hyper::index::FileChunkContinuation;
 use crate::hyper::index::ResolvedChunkRef;
@@ -328,7 +328,8 @@ fn write_resolved_chunk<W: Write>(
     copy_state.check_cancelled()?;
 
     let candidate_window = copy_state.next_candidate_window(chunk_ref);
-    let candidate_chunk = resolve_file_indirected_candidate_chunk(copy_state, candidate_window.as_ref())?;
+    let candidate_chunk =
+        resolve_file_indirected_candidate_chunk(copy_state, candidate_window.as_ref())?;
     let raw_chunk_bytes = match candidate_chunk.as_ref() {
         Some(candidate_chunk) => candidate_chunk.raw_chunk_bytes.clone(),
         None => read_verified_chunk_bytes(copy_state, resolved)?,
@@ -430,24 +431,20 @@ fn try_recover_descriptor_chunk_ref<W: Write>(
     }
 
     if let Some(plan) = copy_state.descriptor_recovery_plan.clone()
-        && let Some(resolved) = resolve_recovered_candidate_record(
-            copy_state.bucket_data_dir,
-            candidate_window,
-            &plan,
-        )?
+        && let Some(resolved) =
+            resolve_recovered_candidate_record(copy_state.bucket_data_dir, candidate_window, &plan)?
     {
         return Ok(Some(resolved));
     }
 
-    let Some(plan) = search_candidate_descriptor_recovery_plan(copy_state.bucket_data_dir, candidate_window)? else {
+    let Some(plan) =
+        search_candidate_descriptor_recovery_plan(copy_state.bucket_data_dir, candidate_window)?
+    else {
         return Ok(None);
     };
-    let resolved = resolve_recovered_candidate_record(
-        copy_state.bucket_data_dir,
-        candidate_window,
-        &plan,
-    )?
-    .expect("fresh recovery plan should resolve current candidate record");
+    let resolved =
+        resolve_recovered_candidate_record(copy_state.bucket_data_dir, candidate_window, &plan)?
+            .expect("fresh recovery plan should resolve current candidate record");
     copy_state.descriptor_recovery_plan = Some(plan);
     Ok(Some(resolved))
 }
@@ -510,7 +507,8 @@ fn search_candidate_descriptor_recovery_plan(
         if !segment_entry.file_type()?.is_dir() {
             continue;
         }
-        let Ok(bucket_segment_id) = segment_entry.file_name().to_string_lossy().parse::<u32>() else {
+        let Ok(bucket_segment_id) = segment_entry.file_name().to_string_lossy().parse::<u32>()
+        else {
             continue;
         };
 
@@ -531,8 +529,8 @@ fn search_candidate_descriptor_recovery_plan(
                 continue;
             };
 
-            let bytes = fs::read(&path)
-                .wrap_err_with(|| format!("Failed to read {}", path.display()))?;
+            let bytes =
+                fs::read(&path).wrap_err_with(|| format!("Failed to read {}", path.display()))?;
             if let Some(offset) = find_candidate_recovery_offset(&bytes, candidate_window) {
                 matches.push(CandidateDescriptorRecoveryPlan {
                     base_record_index: candidate_window.record_index,
@@ -630,7 +628,8 @@ fn read_candidate_recovery_record(
         return Ok(None);
     };
 
-    let offset = usize::try_from(bucket_index_offset).wrap_err("bucket index offset exceeds usize")?;
+    let offset =
+        usize::try_from(bucket_index_offset).wrap_err("bucket index offset exceeds usize")?;
     if offset + 32 > index_bytes.len() {
         return Ok(None);
     }
@@ -708,11 +707,9 @@ fn transform_chunk_bytes<W: Write>(
 ) -> Result<Vec<u8>> {
     let raw_matches_candidate = raw_chunk_matches_candidate(resolved, candidate_window);
 
-    if let Some(bytes) = try_resolve_alternate_logical_stream_chunk(
-        copy_state,
-        resolved,
-        candidate_window,
-    )? {
+    if let Some(bytes) =
+        try_resolve_alternate_logical_stream_chunk(copy_state, resolved, candidate_window)?
+    {
         return Ok(bytes);
     }
 
@@ -760,22 +757,22 @@ fn transform_chunk_bytes<W: Write>(
         candidate_window,
         &copy_state.lz4_dict,
     )
-        .wrap_err_with(|| {
-            let unsupported_reason = if vendor_prepared_hint.is_some() {
-                "vendor-prepared chunk path detected but unsupported"
-            } else {
-                "decrypt/decompress support for flagged chunks is not implemented yet"
-            };
-            format!(
-                "Unsupported transformed chunk in {}: chunk_size={} original_size={} {}{}; {}",
-                copy_state.source.render(),
-                resolved.index_entry.chunk_size,
-                resolved.index_entry.original_size,
-                transform_context,
-                candidate_context,
-                unsupported_reason,
-            )
-        })?;
+    .wrap_err_with(|| {
+        let unsupported_reason = if vendor_prepared_hint.is_some() {
+            "vendor-prepared chunk path detected but unsupported"
+        } else {
+            "decrypt/decompress support for flagged chunks is not implemented yet"
+        };
+        format!(
+            "Unsupported transformed chunk in {}: chunk_size={} original_size={} {}{}; {}",
+            copy_state.source.render(),
+            resolved.index_entry.chunk_size,
+            resolved.index_entry.original_size,
+            transform_context,
+            candidate_context,
+            unsupported_reason,
+        )
+    })?;
 
     if candidate_window.is_none() && !is_known_image_path(copy_state.source) {
         bail!(
@@ -838,7 +835,9 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
         copy_state.alternate_stream_plan = None;
     }
 
-    let Some(plan) = build_alternate_stream_plan(copy_state.bucket_data_dir, manifest, candidate_window)? else {
+    let Some(plan) =
+        build_alternate_stream_plan(copy_state.bucket_data_dir, manifest, candidate_window)?
+    else {
         return Ok(None);
     };
     let Some(bytes) = read_alternate_stream_chunk_bytes(
@@ -907,7 +906,8 @@ fn chunk_might_use_alternate_logical_stream(
         return true;
     }
 
-    candidate_window.is_some_and(|window| !resolved_matches_candidate_record(resolved, &window.current))
+    candidate_window
+        .is_some_and(|window| !resolved_matches_candidate_record(resolved, &window.current))
 }
 
 fn raw_chunk_matches_candidate(
@@ -942,9 +942,9 @@ fn build_alternate_stream_plan(
             let record = parse_pool_index_record(&index_bytes[offset..offset + 32])?;
             let (bucket_segment_id, bucket_id) =
                 parse_pool_index_file_identity(bucket_data_dir, &index_path)?;
-            let Some(stream_base_offset) = u64::from(record.bucket_offset)
-                .checked_sub(candidate_logical_prefix_len(manifest, candidate_window.record_index))
-            else {
+            let Some(stream_base_offset) = u64::from(record.bucket_offset).checked_sub(
+                candidate_logical_prefix_len(manifest, candidate_window.record_index),
+            ) else {
                 continue;
             };
             return Ok(Some(AlternateLogicalStreamPlan {
@@ -970,8 +970,8 @@ fn collect_pool_index_files(pool_root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut pending = vec![pool_root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(&dir)
-            .wrap_err_with(|| format!("Failed to enumerate {}", dir.display()))?
+        for entry in
+            fs::read_dir(&dir).wrap_err_with(|| format!("Failed to enumerate {}", dir.display()))?
         {
             let entry = entry?;
             let path = entry.path();
@@ -998,7 +998,8 @@ fn find_matching_alternate_record_offsets(
 
     let mut offsets = Vec::new();
     for offset in (0..=index_bytes.len() - INDEX_RECORD_LEN).step_by(INDEX_RECORD_LEN) {
-        let Ok(record) = parse_pool_index_record(&index_bytes[offset..offset + INDEX_RECORD_LEN]) else {
+        let Ok(record) = parse_pool_index_record(&index_bytes[offset..offset + INDEX_RECORD_LEN])
+        else {
             continue;
         };
         if record.chunk_size != candidate_window.current.logical_size
@@ -1013,7 +1014,9 @@ fn find_matching_alternate_record_offsets(
             if next_offset + INDEX_RECORD_LEN > index_bytes.len() {
                 continue;
             }
-            let Ok(next_record) = parse_pool_index_record(&index_bytes[next_offset..next_offset + INDEX_RECORD_LEN]) else {
+            let Ok(next_record) =
+                parse_pool_index_record(&index_bytes[next_offset..next_offset + INDEX_RECORD_LEN])
+            else {
                 continue;
             };
             if next_record.chunk_size != next.logical_size
@@ -1031,7 +1034,11 @@ fn find_matching_alternate_record_offsets(
 
 fn parse_pool_index_file_identity(pool_root: &Path, index_path: &Path) -> Result<(u32, u32)> {
     let relative = index_path.strip_prefix(pool_root).wrap_err_with(|| {
-        format!("{} is not under {}", index_path.display(), pool_root.display())
+        format!(
+            "{} is not under {}",
+            index_path.display(),
+            pool_root.display()
+        )
     })?;
     let mut components = relative.components();
     let segment = components
@@ -1065,7 +1072,9 @@ fn parse_pool_index_record(bytes: &[u8]) -> Result<BucketIndexEntry> {
         bucket_offset: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
         original_size: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
         checksum,
-        trailer: Some(u32::from_be_bytes([bytes[28], bytes[29], bytes[30], bytes[31]])),
+        trailer: Some(u32::from_be_bytes([
+            bytes[28], bytes[29], bytes[30], bytes[31],
+        ])),
     })
 }
 
@@ -1096,9 +1105,7 @@ fn format_candidate_transform_context(candidate_window: Option<&CandidateChunkWi
         .collect::<String>();
     format!(
         " candidate_logical_size={} candidate_prepared_size={} candidate_crc32=0x{:08x} candidate_aux_md5_seed={seed_hex}",
-        hint.logical_size,
-        hint.prepared_size,
-        hint.crc32,
+        hint.logical_size, hint.prepared_size, hint.crc32,
     )
 }
 
@@ -1110,7 +1117,10 @@ fn vendor_prepared_chunk_hint_for_resolved(
         return None;
     }
 
-    if resolved.compression_type.is_some_and(|compression_type| compression_type != 0) {
+    if resolved
+        .compression_type
+        .is_some_and(|compression_type| compression_type != 0)
+    {
         return None;
     }
 
@@ -1122,8 +1132,7 @@ fn chunk_requires_transform(resolved: &ResolvedChunkRef) -> bool {
         return compression_type != 0;
     }
 
-    !(resolved.flags == 0
-        && resolved.index_entry.chunk_size == resolved.index_entry.original_size)
+    !(resolved.flags == 0 && resolved.index_entry.chunk_size == resolved.index_entry.original_size)
 }
 
 fn try_lz4_transform(
@@ -1159,11 +1168,8 @@ fn try_lz4_transform(
             }
 
             if !ext_dict.is_empty()
-                && let Ok(bytes) = decompress_with_dict(
-                    candidate,
-                    usize::try_from(expected_size)?,
-                    ext_dict,
-                )
+                && let Ok(bytes) =
+                    decompress_with_dict(candidate, usize::try_from(expected_size)?, ext_dict)
                 && candidate_bytes_match(candidate_window, &bytes)?
             {
                 return Ok(bytes);
@@ -1366,10 +1372,10 @@ fn resolve_destination_path(
 
 #[cfg(test)]
 mod tests {
-    use super::CopyState;
-    use super::looks_like_image_header;
     use super::CandidateChunkWindow;
+    use super::CopyState;
     use super::VendorPreparedChunkHint;
+    use super::looks_like_image_header;
     use super::transform_chunk_bytes;
     use super::write_resolved_chunk;
     use crate::hyper::BucketIndexEntry;
@@ -1466,8 +1472,8 @@ mod tests {
         };
         let next = CandidateChunkRecord {
             md5: [
-                0x66, 0x7B, 0x9E, 0xFF, 0x8F, 0x9B, 0x30, 0x0A, 0x64, 0xB9, 0x0A, 0x40,
-                0x7A, 0xA1, 0x75, 0xED,
+                0x66, 0x7B, 0x9E, 0xFF, 0x8F, 0x9B, 0x30, 0x0A, 0x64, 0xB9, 0x0A, 0x40, 0x7A, 0xA1,
+                0x75, 0xED,
             ],
             flags: 1,
             logical_size: 0x1CFA,
@@ -1516,11 +1522,7 @@ mod tests {
                 .to_string()
                 .contains("candidate_logical_size=7811 candidate_prepared_size=7418")
         );
-        assert!(
-            error
-                .to_string()
-                .contains("candidate_crc32=0xe5e64e4a")
-        );
+        assert!(error.to_string().contains("candidate_crc32=0xe5e64e4a"));
         assert!(
             error
                 .to_string()
@@ -1586,7 +1588,7 @@ mod tests {
             &raw_chunk,
             None,
         )
-            .expect("lz4 transform should succeed for flagged chunk");
+        .expect("lz4 transform should succeed for flagged chunk");
         assert_eq!(transformed, jpegish);
         assert!(looks_like_image_header(&source, &transformed));
     }
@@ -1867,8 +1869,8 @@ mod tests {
         };
         let next = CandidateChunkRecord {
             md5: [
-                0x66, 0x7B, 0x9E, 0xFF, 0x8F, 0x9B, 0x30, 0x0A, 0x64, 0xB9, 0x0A, 0x40,
-                0x7A, 0xA1, 0x75, 0xED,
+                0x66, 0x7B, 0x9E, 0xFF, 0x8F, 0x9B, 0x30, 0x0A, 0x64, 0xB9, 0x0A, 0x40, 0x7A, 0xA1,
+                0x75, 0xED,
             ],
             flags: 1,
             logical_size: 0x1CFA,
@@ -1980,13 +1982,19 @@ mod tests {
         let candidate_raw = compress(expected);
         std::fs::write(bucket_segment_dir.join("24.bucket"), &candidate_raw)
             .expect("candidate bucket file should be written");
-        std::fs::write(bucket_segment_dir.join("99.bucket"), [0xAA, 0xBB, 0xCC, 0xDD])
-            .expect("primary bucket file should be written");
+        std::fs::write(
+            bucket_segment_dir.join("99.bucket"),
+            [0xAA, 0xBB, 0xCC, 0xDD],
+        )
+        .expect("primary bucket file should be written");
 
         let mut bucket24_index = vec![0_u8; 28];
-        bucket24_index[0..4].copy_from_slice(&(u32::try_from(candidate_raw.len()).expect("len fits u32")).to_be_bytes());
+        bucket24_index[0..4].copy_from_slice(
+            &(u32::try_from(candidate_raw.len()).expect("len fits u32")).to_be_bytes(),
+        );
         bucket24_index[4..8].copy_from_slice(&0_u32.to_be_bytes());
-        bucket24_index[8..12].copy_from_slice(&(u32::try_from(expected.len()).expect("len fits u32")).to_be_bytes());
+        bucket24_index[8..12]
+            .copy_from_slice(&(u32::try_from(expected.len()).expect("len fits u32")).to_be_bytes());
         let candidate_checksum: [u8; 16] = Md5::digest(&candidate_raw).into();
         bucket24_index[12..28].copy_from_slice(&candidate_checksum);
         std::fs::write(bucket_segment_dir.join("24.index"), &bucket24_index)
@@ -2043,8 +2051,13 @@ mod tests {
             },
         };
 
-        let remaining = write_resolved_chunk(&mut copy_state, u64::try_from(expected.len()).expect("len fits u64"), 0xDEAD_BEEF, &resolved)
-            .expect("file-indirected manifest should read from its own candidate chunk refs");
+        let remaining = write_resolved_chunk(
+            &mut copy_state,
+            u64::try_from(expected.len()).expect("len fits u64"),
+            0xDEAD_BEEF,
+            &resolved,
+        )
+        .expect("file-indirected manifest should read from its own candidate chunk refs");
 
         assert_eq!(remaining, 0);
         drop(copy_state);
@@ -2065,8 +2078,8 @@ mod tests {
             },
             next: Some(CandidateChunkRecord {
                 md5: [
-                    0x66, 0x7B, 0x9E, 0xFF, 0x8F, 0x9B, 0x30, 0x0A, 0x64, 0xB9, 0x0A, 0x40,
-                    0x7A, 0xA1, 0x75, 0xED,
+                    0x66, 0x7B, 0x9E, 0xFF, 0x8F, 0x9B, 0x30, 0x0A, 0x64, 0xB9, 0x0A, 0x40, 0x7A,
+                    0xA1, 0x75, 0xED,
                 ],
                 flags: 1,
                 logical_size: 0x1CFA,
@@ -2083,8 +2096,8 @@ mod tests {
                 prepared_size: 0x1CFA,
                 crc32: 0xE5E6_4E4A,
                 aux_md5_seed: [
-                    0x66, 0x7B, 0x9E, 0xFF, 0x8F, 0x9B, 0x30, 0x0A, 0x64, 0xB9, 0x0A,
-                    0x40, 0x7A, 0xA1, 0x75, 0xED,
+                    0x66, 0x7B, 0x9E, 0xFF, 0x8F, 0x9B, 0x30, 0x0A, 0x64, 0xB9, 0x0A, 0x40, 0x7A,
+                    0xA1, 0x75, 0xED,
                 ],
             })
         );

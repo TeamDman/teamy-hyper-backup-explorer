@@ -12,6 +12,7 @@ use eyre::Result;
 use eyre::bail;
 use std::path::Path;
 use std::path::PathBuf;
+use tracing::info_span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupArchive {
@@ -55,6 +56,7 @@ impl BackupArchive {
     /// the expected backup structure is missing.
     pub fn open<P: AsRef<Path>>(bkpi_path: P) -> Result<Self> {
         let bkpi_path = bkpi_path.as_ref().to_path_buf();
+        let _span = info_span!("open_backup_archive", path = %bkpi_path.display()).entered();
 
         if !bkpi_path
             .extension()
@@ -213,6 +215,19 @@ impl BackupArchive {
     /// cannot be resolved from the backup metadata databases.
     pub fn list_directory(&self, path: &VirtualPath) -> Result<Vec<DirectoryEntry>> {
         crate::hyper::vfs::list_directory(self, path)
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the provided directory entry does
+    /// not identify a directory or if its children cannot be queried from the
+    /// backup metadata databases.
+    pub fn list_directory_from_entry(
+        &self,
+        path: &VirtualPath,
+        entry: &DirectoryEntry,
+    ) -> Result<Vec<DirectoryEntry>> {
+        crate::hyper::vfs::list_directory_from_entry(self, path, entry)
     }
 
     /// # Errors

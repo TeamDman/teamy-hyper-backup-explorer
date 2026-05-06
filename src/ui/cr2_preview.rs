@@ -30,7 +30,10 @@ const COMPRESSION_JPEG: u16 = 6;
 /// This function will return an error if the bytes are not a CR2-like TIFF file
 /// or if a JPEG embedded preview cannot be located safely.
 pub fn extract_cr2_embedded_preview(bytes: &[u8]) -> eyre::Result<Cr2EmbeddedPreview<'_>> {
-    eyre::ensure!(bytes.len() >= 16, "CR2 file is too small to contain a TIFF header");
+    eyre::ensure!(
+        bytes.len() >= 16,
+        "CR2 file is too small to contain a TIFF header"
+    );
 
     let byte_order = parse_byte_order(bytes)?;
     let tiff_marker = read_u16(bytes, 2, byte_order)?;
@@ -51,19 +54,23 @@ pub fn extract_cr2_embedded_preview(bytes: &[u8]) -> eyre::Result<Cr2EmbeddedPre
         .unwrap_or(Cr2Orientation::Horizontal);
 
     let ifd1_offset = ifd0.next_ifd_offset as usize;
-    eyre::ensure!(ifd1_offset != 0, "CR2 file does not contain a thumbnail IFD");
+    eyre::ensure!(
+        ifd1_offset != 0,
+        "CR2 file does not contain a thumbnail IFD"
+    );
     let ifd1 = parse_ifd(bytes, ifd1_offset, byte_order)?;
 
-    let compression = ifd1.entry_value_u16(TAG_COMPRESSION).unwrap_or(COMPRESSION_JPEG);
+    let compression = ifd1
+        .entry_value_u16(TAG_COMPRESSION)
+        .unwrap_or(COMPRESSION_JPEG);
     eyre::ensure!(
         compression == COMPRESSION_JPEG,
         "CR2 embedded preview is not a JPEG thumbnail"
     );
 
-    let jpeg_offset = ifd1
-        .entry_value_u32(TAG_JPEG_IF_OFFSET)
-        .ok_or_else(|| eyre::eyre!("CR2 thumbnail is missing JpegIFOffset"))?
-        as usize;
+    let jpeg_offset =
+        ifd1.entry_value_u32(TAG_JPEG_IF_OFFSET)
+            .ok_or_else(|| eyre::eyre!("CR2 thumbnail is missing JpegIFOffset"))? as usize;
     let jpeg_len = ifd1
         .entry_value_u32(TAG_JPEG_IF_BYTE_COUNT)
         .ok_or_else(|| eyre::eyre!("CR2 thumbnail is missing JpegIFByteCount"))?
@@ -115,33 +122,42 @@ struct IfdEntry {
 
 impl ParsedIfd {
     fn entry_value_u16(&self, tag: u16) -> Option<u16> {
-        self.entries.iter().find(|entry| entry.tag == tag).and_then(|entry| {
-            if entry.count != 1 {
-                return None;
-            }
-            match entry.field_type {
-                3 => Some(entry.value_or_offset as u16),
-                4 => u16::try_from(entry.value_or_offset).ok(),
-                _ => None,
-            }
-        })
+        self.entries
+            .iter()
+            .find(|entry| entry.tag == tag)
+            .and_then(|entry| {
+                if entry.count != 1 {
+                    return None;
+                }
+                match entry.field_type {
+                    3 => Some(entry.value_or_offset as u16),
+                    4 => u16::try_from(entry.value_or_offset).ok(),
+                    _ => None,
+                }
+            })
     }
 
     fn entry_value_u32(&self, tag: u16) -> Option<u32> {
-        self.entries.iter().find(|entry| entry.tag == tag).and_then(|entry| {
-            if entry.count != 1 {
-                return None;
-            }
-            match entry.field_type {
-                3 | 4 => Some(entry.value_or_offset),
-                _ => None,
-            }
-        })
+        self.entries
+            .iter()
+            .find(|entry| entry.tag == tag)
+            .and_then(|entry| {
+                if entry.count != 1 {
+                    return None;
+                }
+                match entry.field_type {
+                    3 | 4 => Some(entry.value_or_offset),
+                    _ => None,
+                }
+            })
     }
 }
 
 fn parse_ifd(bytes: &[u8], offset: usize, byte_order: ByteOrder) -> eyre::Result<ParsedIfd> {
-    eyre::ensure!(offset + 2 <= bytes.len(), "IFD header extends past file bounds");
+    eyre::ensure!(
+        offset + 2 <= bytes.len(),
+        "IFD header extends past file bounds"
+    );
     let entry_count = read_u16(bytes, offset, byte_order)? as usize;
     let entries_offset = offset + 2;
     let next_ifd_offset_pos = entries_offset + (entry_count * 12);
@@ -207,15 +223,11 @@ mod tests {
             0x00, 0x00,
         ];
         bytes.extend_from_slice(&[
-            0x01, 0x00,
-            0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
-            0x22, 0x00, 0x00, 0x00,
-            0x03, 0x00,
-            0x03, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
-            0x01, 0x02, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4C, 0x00, 0x00, 0x00,
-            0x02, 0x02, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00,
-            0xFF, 0xD8, 0xFF, 0xD9,
+            0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+            0x22, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x06, 0x00, 0x00, 0x00, 0x01, 0x02, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4C, 0x00,
+            0x00, 0x00, 0x02, 0x02, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0xFF, 0xD8, 0xFF, 0xD9,
         ]);
 
         let preview = extract_cr2_embedded_preview(&bytes).expect("preview should parse");

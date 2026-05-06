@@ -11,9 +11,9 @@ use image::RgbaImage;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 #[cfg(feature = "tracy")]
 use tracing::debug_span;
 use zune_jpeg::JpegDecoder;
@@ -224,11 +224,11 @@ impl PreviewCache {
 
         let file_name = entry.name.clone();
         let max_texture_side = ctx.input(|input| input.max_texture_side);
-        let (color_image, image_size) = match decode_image(&file_name, bytes.as_ref(), max_texture_side)
-        {
-            Ok(decoded) => decoded,
-            Err(error) => return PreviewLoadResult::Error(error.to_string()),
-        };
+        let (color_image, image_size) =
+            match decode_image(&file_name, bytes.as_ref(), max_texture_side) {
+                Ok(decoded) => decoded,
+                Err(error) => return PreviewLoadResult::Error(error.to_string()),
+            };
         self.store_loaded_result(
             ctx,
             path,
@@ -308,12 +308,7 @@ impl PreviewCache {
         let bytes = loader()?;
         let byte_len = bytes.len();
         let bytes = Arc::<[u8]>::from(bytes);
-        self.insert_entry(
-            key.clone(),
-            Some(Arc::clone(&bytes)),
-            byte_len,
-            None,
-        );
+        self.insert_entry(key.clone(), Some(Arc::clone(&bytes)), byte_len, None);
         self.touch(&key);
         Ok(bytes)
     }
@@ -482,12 +477,9 @@ fn decode_dynamic_image(file_name: &str, bytes: &[u8]) -> eyre::Result<image::Dy
     match image::load_from_memory(bytes) {
         Ok(decoded) => Ok(decoded),
         Err(primary_error)
-            if file_name
-                .rsplit_once('.')
-                .is_some_and(|(_, extension)| {
-                    extension.eq_ignore_ascii_case("jpg")
-                        || extension.eq_ignore_ascii_case("jpeg")
-                }) =>
+            if file_name.rsplit_once('.').is_some_and(|(_, extension)| {
+                extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg")
+            }) =>
         {
             decode_jpeg_with_zune(bytes).wrap_err_with(|| {
                 format!(

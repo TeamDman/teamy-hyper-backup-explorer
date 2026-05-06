@@ -21,8 +21,8 @@ use crate::ui::state::SelectedEntry;
 use crate::ui::state::SelectionRequest;
 use crate::ui::state::VisibleTreeEntry;
 use eframe::egui;
-use std::collections::BTreeSet;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -91,7 +91,11 @@ pub enum PreviewDisplaySource {
 impl PreviewDisplayTarget {
     #[must_use]
     pub fn new(path: VirtualPath, entry: DirectoryEntry, source: PreviewDisplaySource) -> Self {
-        Self { path, entry, source }
+        Self {
+            path,
+            entry,
+            source,
+        }
     }
 
     #[must_use]
@@ -172,12 +176,23 @@ impl<'a> HyperBackupUiBehavior<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeViewId {
+    BackupTree,
+    IndicatedItems,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HyperBackupUiAction {
     RequestSelection {
+        view: TreeViewId,
         path: VirtualPath,
         entry: DirectoryEntry,
         request: SelectionRequest,
+    },
+    ToggleExpanded {
+        view: TreeViewId,
+        path: VirtualPath,
     },
     HoverPreviewCandidate {
         path: VirtualPath,
@@ -251,7 +266,8 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                     self.archive,
                     self.state.backup_tree_mut(),
                     self.backup_tree_flatten_loading,
-                    self.project_config.map(|config| config.indication_presets.as_slice()),
+                    self.project_config
+                        .map(|config| config.indication_presets.as_slice()),
                     self.warming_preview_paths,
                     self.cached_preview_paths,
                     self.actions,
@@ -368,7 +384,8 @@ pub fn create_default_tree() -> egui_tiles::Tree<HyperBackupUiPane> {
 
     let preview_column =
         tiles.insert_vertical_tile(vec![preview_workspace, indications, inspector]);
-    let right_column = tiles.insert_vertical_tile(vec![indicated_items, extraction_queue, file_types]);
+    let right_column =
+        tiles.insert_vertical_tile(vec![indicated_items, extraction_queue, file_types]);
     let root = tiles.insert_horizontal_tile(vec![backup_tree, preview_column, right_column]);
 
     egui_tiles::Tree::new("teamy_hyper_backup_explorer_ui", root, tiles)
@@ -560,7 +577,9 @@ fn draw_extraction_queue_pane(
                 let enabled = project_config
                     .decompress_indications
                     .iter()
-                    .any(|configured| normalize_indication(configured) == normalize_indication(indication));
+                    .any(|configured| {
+                        normalize_indication(configured) == normalize_indication(indication)
+                    });
                 let mut button = egui::Button::new(indication);
                 if enabled {
                     button = button
@@ -692,12 +711,7 @@ fn draw_indicated_items_pane(
                             for path in flattened_paths {
                                 let label = path.render();
                                 draw_indicated_item_leaf(
-                                    ui,
-                                    archive,
-                                    tree_state,
-                                    &path,
-                                    &label,
-                                    actions,
+                                    ui, archive, tree_state, &path, &label, actions,
                                 );
                             }
                         } else {
@@ -776,7 +790,9 @@ fn draw_indicated_item_node(
 
         egui::CollapsingHeader::new(name)
             .default_open(false)
-            .show(ui, |ui| draw_indicated_item_node(ui, archive, tree_state, child, actions));
+            .show(ui, |ui| {
+                draw_indicated_item_node(ui, archive, tree_state, child, actions)
+            });
     }
 }
 
@@ -797,11 +813,13 @@ fn draw_indicated_item_leaf(
 ) {
     let selected = tree_state.is_selected(path);
     let pending = tree_state.is_pending_selection(path);
-    let button = egui::Button::new(label).selected(selected).fill(if pending {
-        ui.visuals().warn_fg_color.gamma_multiply(0.18)
-    } else {
-        egui::Color32::TRANSPARENT
-    });
+    let button = egui::Button::new(label)
+        .selected(selected)
+        .fill(if pending {
+            ui.visuals().warn_fg_color.gamma_multiply(0.18)
+        } else {
+            egui::Color32::TRANSPARENT
+        });
     let response = ui.add(button);
     if response.hovered()
         && let Ok(entry) = archive.resolve_entry(path)
@@ -816,6 +834,7 @@ fn draw_indicated_item_leaf(
         && let Ok(entry) = archive.resolve_entry(path)
     {
         actions.push(HyperBackupUiAction::RequestSelection {
+            view: TreeViewId::IndicatedItems,
             path: path.clone(),
             entry,
             request: SelectionRequest {
@@ -860,8 +879,8 @@ fn draw_preview_workspace_pane(
     // ui[impl preview.shows-most-recent-selection]
     ui.group(|ui| {
         ui.set_min_height(260.0);
-        let preview_target_ready = preview_target
-            .is_some_and(|target| preview_cache.has_cached_result(target.path()));
+        let preview_target_ready =
+            preview_target.is_some_and(|target| preview_cache.has_cached_result(target.path()));
         if let Some(preview_target) = preview_target {
             let title = match preview_target.source() {
                 PreviewDisplaySource::Selection => "Focused preview",
@@ -879,7 +898,10 @@ fn draw_preview_workspace_pane(
                         format!("Loading preview for {}", preview_target.path().render())
                     }
                     PreviewDisplaySource::Hover => {
-                        format!("Prefetching hover preview for {}", preview_target.path().render())
+                        format!(
+                            "Prefetching hover preview for {}",
+                            preview_target.path().render()
+                        )
                     }
                 };
                 ui.small(message);
@@ -887,7 +909,9 @@ fn draw_preview_workspace_pane(
         } else if let Some(pending_selection_path) = pending_selection_path {
             ui.small(format!("Loading preview for {pending_selection_path}"));
         }
-        if preview_target.is_none() && let Some(selection) = latest_selection {
+        if preview_target.is_none()
+            && let Some(selection) = latest_selection
+        {
             ui.monospace(selection.path().render());
         }
         if let Some(preview_target) = preview_target {
@@ -954,7 +978,10 @@ fn render_preview_debug_info(
     }
 
     if let Some(preview_target) = preview_target {
-        lines.push(format!("displayed path: {}", preview_target.path().render()));
+        lines.push(format!(
+            "displayed path: {}",
+            preview_target.path().render()
+        ));
         lines.push(format!("displayed source: {:?}", preview_target.source()));
     }
 
@@ -1128,7 +1155,10 @@ fn draw_preview_inspector_section(
             }
             Some(PreviewLoadResult::Image(image)) => {
                 ui.monospace("preview result: image");
-                ui.monospace(format!("zoom: {:.0}%", preview_workspace.zoom_factor() * 100.0));
+                ui.monospace(format!(
+                    "zoom: {:.0}%",
+                    preview_workspace.zoom_factor() * 100.0
+                ));
                 ui.monospace(format!(
                     "image size: {} x {} px",
                     image.image_size[0], image.image_size[1]
@@ -1371,9 +1401,8 @@ fn draw_indication_management_controls(
                 let mut rename_text = ui
                     .data_mut(|data| data.get_persisted::<String>(rename_id))
                     .unwrap_or_else(|| indication.clone());
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut rename_text).desired_width(180.0),
-                );
+                let response =
+                    ui.add(egui::TextEdit::singleline(&mut rename_text).desired_width(180.0));
                 let should_rename = ui.button("Rename").clicked()
                     || (response.lost_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter))
@@ -1392,7 +1421,7 @@ fn draw_indication_management_controls(
 
 fn draw_tree_row(
     ui: &mut egui::Ui,
-    archive: &BackupArchive,
+    _archive: &BackupArchive,
     tree_state: &mut BackupTreeState,
     _visible_entries: &[VisibleTreeEntry],
     visible_entry: &VisibleTreeEntry,
@@ -1412,34 +1441,61 @@ fn draw_tree_row(
         ui.add_space(row_indent);
 
         if visible_entry.entry().kind == EntryKind::Directory {
-            let arrow = if tree_state.is_expanded(visible_entry.path()) {
+            let restoring = tree_state.is_directory_loading(visible_entry.path());
+            let arrow = if restoring {
+                "..."
+            } else if tree_state.is_expanded(visible_entry.path()) {
                 "▼"
             } else {
                 "▶"
             };
             if ui.small_button(arrow).clicked() {
-                tree_state.toggle_expanded(archive, visible_entry.path());
+                actions.push(HyperBackupUiAction::ToggleExpanded {
+                    view: TreeViewId::BackupTree,
+                    path: visible_entry.path().clone(),
+                });
             }
         } else {
             ui.add_space(22.0);
         }
 
         let label = tree_label(visible_entry.entry());
-        let size_fraction = tree_state.sibling_size_fraction(visible_entry.path(), visible_entry.entry());
+        let size_fraction =
+            tree_state.sibling_size_fraction(visible_entry.path(), visible_entry.entry());
         let selected = tree_state.is_selected(visible_entry.path());
         let pending = tree_state.is_pending_selection(visible_entry.path());
+        let auto_expand_pending = tree_state.is_auto_expand_pending(visible_entry.path());
+        let loading_directory = tree_state.is_directory_loading(visible_entry.path());
         let prefetched = cached_preview_paths.contains(&visible_entry.path().render());
         let warming = warming_preview_paths.contains(&visible_entry.path().render());
         let desired_size = egui::vec2(
             ui.available_width(),
-            ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button)),
+            ui.spacing()
+                .interact_size
+                .y
+                .max(ui.text_style_height(&egui::TextStyle::Button)),
         );
         let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
 
         if ui.is_rect_visible(rect) {
             if selected {
-                ui.painter()
-                    .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill.gamma_multiply(0.4));
+                ui.painter().rect_filled(
+                    rect,
+                    2.0,
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.4),
+                );
+            } else if loading_directory {
+                ui.painter().rect_filled(
+                    rect,
+                    2.0,
+                    egui::Color32::from_rgb(66, 108, 166).gamma_multiply(0.28),
+                );
+            } else if auto_expand_pending {
+                ui.painter().rect_filled(
+                    rect,
+                    2.0,
+                    egui::Color32::from_rgb(78, 134, 92).gamma_multiply(0.24),
+                );
             } else if pending {
                 ui.painter().rect_filled(
                     rect,
@@ -1474,6 +1530,10 @@ fn draw_tree_row(
                 );
                 let fill_color = if selected {
                     ui.visuals().selection.bg_fill.gamma_multiply(0.8)
+                } else if loading_directory {
+                    egui::Color32::from_rgb(104, 156, 224).gamma_multiply(0.5)
+                } else if auto_expand_pending {
+                    egui::Color32::from_rgb(116, 182, 128).gamma_multiply(0.45)
                 } else if pending {
                     ui.visuals().warn_fg_color.gamma_multiply(0.4)
                 } else if prefetched {
@@ -1488,6 +1548,10 @@ fn draw_tree_row(
 
             let text_color = if selected {
                 ui.visuals().selection.stroke.color
+            } else if loading_directory {
+                egui::Color32::from_rgb(220, 236, 255)
+            } else if auto_expand_pending {
+                egui::Color32::from_rgb(220, 246, 226)
             } else if pending {
                 ui.visuals().warn_fg_color
             } else if prefetched {
@@ -1508,6 +1572,7 @@ fn draw_tree_row(
 
         if response.clicked() {
             actions.push(HyperBackupUiAction::RequestSelection {
+                view: TreeViewId::BackupTree,
                 path: visible_entry.path().clone(),
                 entry: visible_entry.entry().clone(),
                 request: selection_request,
@@ -1566,6 +1631,17 @@ fn draw_tree_row(
                 ui.visuals().error_fg_color,
                 format!("Failed to load {}: {error}", visible_entry.path().render()),
             );
+        });
+    } else if visible_entry.entry().kind == EntryKind::Directory
+        && tree_state.is_directory_loading(visible_entry.path())
+    {
+        ui.horizontal(|ui| {
+            let depth = u16::try_from(visible_entry.depth()).map_or(f32::from(u16::MAX), f32::from);
+            ui.add_space((depth + 1.0) * 18.0);
+            ui.small(format!(
+                "Restoring expanded directory {}...",
+                visible_entry.path().render()
+            ));
         });
     }
 }
@@ -1651,13 +1727,16 @@ fn draw_preview_contents(
             if response.hovered() {
                 let scroll_delta = ui.ctx().input(|input| input.raw_scroll_delta.y);
                 if scroll_delta.abs() > f32::EPSILON {
-                    let pointer = response.hover_pos().unwrap_or(viewport_rect.center());
+                    let hover_pos = response.hover_pos().unwrap_or(viewport_rect.center());
                     let old_display_size = base_size * zoom_factor;
-                    let old_rect = egui::Rect::from_center_size(viewport_rect.center() + pan, old_display_size);
+                    let old_rect = egui::Rect::from_center_size(
+                        viewport_rect.center() + pan,
+                        old_display_size,
+                    );
                     let normalized = if old_rect.width() > 0.0 && old_rect.height() > 0.0 {
                         egui::vec2(
-                            (pointer.x - old_rect.min.x) / old_rect.width(),
-                            (pointer.y - old_rect.min.y) / old_rect.height(),
+                            (hover_pos.x - old_rect.min.x) / old_rect.width(),
+                            (hover_pos.y - old_rect.min.y) / old_rect.height(),
                         )
                     } else {
                         egui::vec2(0.5, 0.5)
@@ -1667,8 +1746,8 @@ fn draw_preview_contents(
                     let new_zoom_factor = (zoom_factor * zoom_multiplier).clamp(1.0, 24.0);
                     let new_display_size = base_size * new_zoom_factor;
                     let new_min = egui::pos2(
-                        pointer.x - (normalized.x * new_display_size.x),
-                        pointer.y - (normalized.y * new_display_size.y),
+                        hover_pos.x - (normalized.x * new_display_size.x),
+                        hover_pos.y - (normalized.y * new_display_size.y),
                     );
                     let new_center = egui::pos2(
                         new_min.x + (new_display_size.x * 0.5),
@@ -1687,9 +1766,15 @@ fn draw_preview_contents(
             pan = clamp_preview_pan(viewport_rect.size(), display_size, pan);
             preview_workspace.set_view(zoom_factor, pan);
 
-            let image_rect = egui::Rect::from_center_size(viewport_rect.center() + pan, display_size);
+            let image_rect =
+                egui::Rect::from_center_size(viewport_rect.center() + pan, display_size);
             painter.rect_filled(viewport_rect, 4.0, ui.visuals().extreme_bg_color);
-            paint_transformed_preview_image(&painter, preview_image.texture.id(), image_rect, transform);
+            paint_transformed_preview_image(
+                &painter,
+                preview_image.texture.id(),
+                image_rect,
+                transform,
+            );
             painter.rect_stroke(
                 viewport_rect,
                 4.0,
@@ -1698,11 +1783,12 @@ fn draw_preview_contents(
             );
 
             if response.hovered() {
-                ui.ctx().set_cursor_icon(if response.dragged_by(egui::PointerButton::Primary) {
-                    egui::CursorIcon::Grabbing
-                } else {
-                    egui::CursorIcon::Grab
-                });
+                ui.ctx()
+                    .set_cursor_icon(if response.dragged_by(egui::PointerButton::Primary) {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
             }
         }
     }
@@ -1712,7 +1798,11 @@ fn is_supported_tree_entry(entry: &DirectoryEntry) -> bool {
     entry.kind == EntryKind::Directory || is_previewable_image_name(&entry.name)
 }
 
-fn clamp_preview_pan(viewport_size: egui::Vec2, image_size: egui::Vec2, pan: egui::Vec2) -> egui::Vec2 {
+fn clamp_preview_pan(
+    viewport_size: egui::Vec2,
+    image_size: egui::Vec2,
+    pan: egui::Vec2,
+) -> egui::Vec2 {
     let overflow_x = ((image_size.x - viewport_size.x) * 0.5).max(0.0);
     let overflow_y = ((image_size.y - viewport_size.y) * 0.5).max(0.0);
     egui::vec2(
@@ -1755,13 +1845,7 @@ fn paint_transformed_preview_image(
             color: egui::Color32::WHITE,
         });
     }
-    mesh.indices.extend_from_slice(&[
-        start,
-        start + 1,
-        start + 2,
-        start,
-        start + 2,
-        start + 3,
-    ]);
+    mesh.indices
+        .extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
     painter.add(egui::Shape::mesh(mesh));
 }

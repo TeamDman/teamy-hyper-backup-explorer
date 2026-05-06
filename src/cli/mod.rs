@@ -52,7 +52,8 @@ impl PartialEq for Cli {
 
 impl Cli {
     fn command_or_default(self) -> Command {
-        self.command.unwrap_or(Command::Ui(UiArgs { bkpi_path: None }))
+        self.command
+            .unwrap_or(Command::Ui(UiArgs { bkpi_path: None }))
     }
 
     /// # Errors
@@ -111,7 +112,10 @@ mod tests {
     fn defaults_missing_subcommand_to_ui() {
         let cli: Cli = figue::from_slice(&[]).unwrap();
         assert_eq!(cli.command, None);
-        assert_eq!(cli.command_or_default(), Command::Ui(UiArgs { bkpi_path: None }));
+        assert_eq!(
+            cli.command_or_default(),
+            Command::Ui(UiArgs { bkpi_path: None })
+        );
     }
 
     #[test]

@@ -161,6 +161,45 @@ pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec
 
 /// # Errors
 ///
+/// This function will return an error if the provided entry is not a
+/// directory, is missing its backing `name_id`, or if its children cannot be
+/// queried from the backup share database.
+pub fn list_directory_from_entry(
+    archive: &BackupArchive,
+    path: &VirtualPath,
+    entry: &DirectoryEntry,
+) -> Result<Vec<DirectoryEntry>> {
+    if path.is_root() {
+        return list_root_shares(archive.share_root_dir());
+    }
+
+    if entry.kind != EntryKind::Directory {
+        bail!("{} is not a directory in {}", entry.name, path.render());
+    }
+
+    let Some(parent_name_id) = entry.name_id() else {
+        bail!(
+            "Directory entry {} in {} is missing the backing name_id",
+            entry.name,
+            path.render()
+        );
+    };
+
+    let Some(share_name) = path.share_name() else {
+        bail!("Virtual path {} is missing a share name", path.render());
+    };
+
+    let share_db_path = archive.share_root_dir().join(share_name).join("1.db");
+    if !share_db_path.is_file() {
+        bail!("Share database {} does not exist", share_db_path.display());
+    }
+
+    let entries = list_share_directory_rows(&share_db_path, parent_name_id)?;
+    Ok(entries.into_iter().map(map_share_row).collect())
+}
+
+/// # Errors
+///
 /// This function will return an error if the requested virtual entry cannot be
 /// resolved from the backup metadata databases.
 pub fn resolve_entry(archive: &BackupArchive, path: &VirtualPath) -> Result<DirectoryEntry> {
