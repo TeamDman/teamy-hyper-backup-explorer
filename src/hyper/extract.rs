@@ -364,6 +364,8 @@ struct CandidateDescriptorRecoveryPlan {
 struct AlternateStreamIndexCache {
     files: Option<Vec<AlternateStreamIndexFile>>,
     bytes_by_index: HashMap<usize, Vec<u8>>,
+    records_by_index: HashMap<usize, Vec<BucketIndexEntry>>,
+    file_indexes_by_checksum: HashMap<[u8; 16], Vec<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1134,24 +1136,56 @@ fn build_alternate_stream_plan(
         .files
         .as_ref()
         .expect("alternate stream index files should be initialized");
-    for (index_file_index, index_file) in index_files.iter().enumerate() {
-        let index_bytes = if let Some(index_bytes) = cache.bytes_by_index.get(&index_file_index) {
-            index_bytes
+    let candidate_file_indexes = cache
+        .file_indexes_by_checksum
+        .get(&candidate_window.current.md5)
+        .cloned();
+    let index_file_indexes: Box<dyn Iterator<Item = usize>> =
+        if let Some(candidate_file_indexes) = candidate_file_indexes {
+            Box::new(candidate_file_indexes.into_iter())
         } else {
-            #[cfg(feature = "tracy")]
-            let _span = debug_span!("alternate_logical_stream_read_index_file").entered();
-            let index_bytes = fs::read(&index_file.path)
-                .wrap_err_with(|| format!("Failed to read {}", index_file.path.display()))?;
-            cache.bytes_by_index.insert(index_file_index, index_bytes);
-            cache
-                .bytes_by_index
-                .get(&index_file_index)
-                .expect("alternate stream index bytes should have just been cached")
+            Box::new(0..index_files.len())
         };
-        if let Some(offset) =
-            find_first_matching_alternate_record_offset(&index_bytes, candidate_window)
+    for index_file_index in index_file_indexes {
+        let index_file = &index_files[index_file_index];
+        if !cache.records_by_index.contains_key(&index_file_index) {
+            let index_bytes = if let Some(index_bytes) = cache.bytes_by_index.get(&index_file_index)
+            {
+                index_bytes
+            } else {
+                #[cfg(feature = "tracy")]
+                let _span = debug_span!("alternate_logical_stream_read_index_file").entered();
+                let index_bytes = fs::read(&index_file.path)
+                    .wrap_err_with(|| format!("Failed to read {}", index_file.path.display()))?;
+                cache.bytes_by_index.insert(index_file_index, index_bytes);
+                cache
+                    .bytes_by_index
+                    .get(&index_file_index)
+                    .expect("alternate stream index bytes should have just been cached")
+            };
+            let records = parse_pool_index_records(index_bytes)?;
+            let mut seen_checksums = Vec::new();
+            for record in &records {
+                if seen_checksums.contains(&record.checksum) {
+                    continue;
+                }
+                seen_checksums.push(record.checksum);
+                cache
+                    .file_indexes_by_checksum
+                    .entry(record.checksum)
+                    .or_default()
+                    .push(index_file_index);
+            }
+            cache.records_by_index.insert(index_file_index, records);
+        }
+        let records = cache
+            .records_by_index
+            .get(&index_file_index)
+            .expect("alternate stream index records should be cached");
+        if let Some(record_index) =
+            find_first_matching_alternate_record_index(records, candidate_window)
         {
-            let record = parse_pool_index_record(&index_bytes[offset..offset + 32])?;
+            let record = &records[record_index];
             let Some(stream_base_offset) =
                 u64::from(record.bucket_offset).checked_sub(logical_offset)
             else {
@@ -1167,47 +1201,20 @@ fn build_alternate_stream_plan(
     Ok(None)
 }
 
-fn collect_pool_index_files(pool_root: &Path) -> Result<Vec<AlternateStreamIndexFile>> {
-    let mut files = Vec::new();
-    let mut pending = vec![pool_root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for entry in
-            fs::read_dir(&dir).wrap_err_with(|| format!("Failed to enumerate {}", dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                pending.push(path);
-            } else if path.extension() == Some(OsStr::new("index")) {
-                let (bucket_segment_id, bucket_id) =
-                    parse_pool_index_file_identity(pool_root, &path)?;
-                files.push(AlternateStreamIndexFile {
-                    path,
-                    bucket_segment_id,
-                    bucket_id,
-                });
-            }
-        }
+fn parse_pool_index_records(index_bytes: &[u8]) -> Result<Vec<BucketIndexEntry>> {
+    const INDEX_RECORD_LEN: usize = 32;
+    let mut records = Vec::with_capacity(index_bytes.len() / INDEX_RECORD_LEN);
+    for record_bytes in index_bytes.chunks_exact(INDEX_RECORD_LEN) {
+        records.push(parse_pool_index_record(record_bytes)?);
     }
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(files)
+    Ok(records)
 }
 
-fn find_first_matching_alternate_record_offset(
-    index_bytes: &[u8],
+fn find_first_matching_alternate_record_index(
+    records: &[BucketIndexEntry],
     candidate_window: &CandidateChunkWindow,
 ) -> Option<usize> {
-    const INDEX_RECORD_LEN: usize = 32;
-    if index_bytes.len() < INDEX_RECORD_LEN {
-        return None;
-    }
-
-    for offset in (0..=index_bytes.len() - INDEX_RECORD_LEN).step_by(INDEX_RECORD_LEN) {
-        let Ok(record) = parse_pool_index_record(&index_bytes[offset..offset + INDEX_RECORD_LEN])
-        else {
-            continue;
-        };
+    for (record_index, record) in records.iter().enumerate() {
         if record.chunk_size != candidate_window.current.logical_size
             || record.original_size != candidate_window.current.logical_size
             || record.checksum != candidate_window.current.md5
@@ -1216,13 +1223,7 @@ fn find_first_matching_alternate_record_offset(
         }
 
         if let Some(next) = &candidate_window.next {
-            let next_offset = offset + INDEX_RECORD_LEN;
-            if next_offset + INDEX_RECORD_LEN > index_bytes.len() {
-                continue;
-            }
-            let Ok(next_record) =
-                parse_pool_index_record(&index_bytes[next_offset..next_offset + INDEX_RECORD_LEN])
-            else {
+            let Some(next_record) = records.get(record_index + 1) else {
                 continue;
             };
             if next_record.chunk_size != next.logical_size
@@ -1233,7 +1234,7 @@ fn find_first_matching_alternate_record_offset(
             }
         }
 
-        return Some(offset);
+        return Some(record_index);
     }
     None
 }
@@ -1282,6 +1283,33 @@ fn parse_pool_index_record(bytes: &[u8]) -> Result<BucketIndexEntry> {
             bytes[28], bytes[29], bytes[30], bytes[31],
         ])),
     })
+}
+
+fn collect_pool_index_files(pool_root: &Path) -> Result<Vec<AlternateStreamIndexFile>> {
+    let mut files = Vec::new();
+    let mut pending = vec![pool_root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in
+            fs::read_dir(&dir).wrap_err_with(|| format!("Failed to enumerate {}", dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if path.extension() == Some(OsStr::new("index")) {
+                let (bucket_segment_id, bucket_id) =
+                    parse_pool_index_file_identity(pool_root, &path)?;
+                files.push(AlternateStreamIndexFile {
+                    path,
+                    bucket_segment_id,
+                    bucket_id,
+                });
+            }
+        }
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
 }
 
 fn format_chunk_transform_context(resolved: &ResolvedChunkRef) -> String {

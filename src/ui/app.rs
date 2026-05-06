@@ -125,8 +125,6 @@ struct TracedUiEventLoop<'a> {
     inner: eframe::EframeWinitApplication<'a>,
     #[cfg(feature = "tracy")]
     waiting_span: Option<EnteredSpan>,
-    #[cfg(feature = "tracy")]
-    dispatch_span: Option<EnteredSpan>,
 }
 
 impl<'a> TracedUiEventLoop<'a> {
@@ -135,29 +133,23 @@ impl<'a> TracedUiEventLoop<'a> {
             inner,
             #[cfg(feature = "tracy")]
             waiting_span: None,
-            #[cfg(feature = "tracy")]
-            dispatch_span: None,
         }
     }
 
     #[cfg(feature = "tracy")]
-    fn enter_dispatch(&mut self) {
+    fn leave_wait(&mut self) {
         self.waiting_span.take();
-        if self.dispatch_span.is_none() {
-            self.dispatch_span = Some(info_span!("ui_event_loop_dispatch").entered());
-        }
     }
 
     #[cfg(feature = "tracy")]
     fn enter_wait(&mut self) {
-        self.dispatch_span.take();
         if self.waiting_span.is_none() {
             self.waiting_span = Some(info_span!("ui_event_loop_wait").entered());
         }
     }
 
     #[cfg(not(feature = "tracy"))]
-    fn enter_dispatch(&mut self) {}
+    fn leave_wait(&mut self) {}
 
     #[cfg(not(feature = "tracy"))]
     fn enter_wait(&mut self) {}
@@ -165,8 +157,10 @@ impl<'a> TracedUiEventLoop<'a> {
 
 impl ApplicationHandler<eframe::UserEvent> for TracedUiEventLoop<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.enter_dispatch();
-        self.inner.resumed(event_loop);
+        self.leave_wait();
+        info_span!("ui_event_loop_resumed").in_scope(|| {
+            self.inner.resumed(event_loop);
+        });
     }
 
     fn window_event(
@@ -175,18 +169,24 @@ impl ApplicationHandler<eframe::UserEvent> for TracedUiEventLoop<'_> {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        self.enter_dispatch();
-        self.inner.window_event(event_loop, window_id, event);
+        self.leave_wait();
+        info_span!("ui_event_loop_window_event").in_scope(|| {
+            self.inner.window_event(event_loop, window_id, event);
+        });
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        self.enter_dispatch();
-        self.inner.new_events(event_loop, cause);
+        self.leave_wait();
+        info_span!("ui_event_loop_new_events").in_scope(|| {
+            self.inner.new_events(event_loop, cause);
+        });
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: eframe::UserEvent) {
-        self.enter_dispatch();
-        self.inner.user_event(event_loop, event);
+        self.leave_wait();
+        info_span!("ui_event_loop_user_event").in_scope(|| {
+            self.inner.user_event(event_loop, event);
+        });
     }
 
     fn device_event(
@@ -195,33 +195,42 @@ impl ApplicationHandler<eframe::UserEvent> for TracedUiEventLoop<'_> {
         device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        self.enter_dispatch();
-        self.inner.device_event(event_loop, device_id, event);
+        self.leave_wait();
+        info_span!("ui_event_loop_device_event").in_scope(|| {
+            self.inner.device_event(event_loop, device_id, event);
+        });
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.inner.about_to_wait(event_loop);
+        info_span!("ui_event_loop_about_to_wait").in_scope(|| {
+            self.inner.about_to_wait(event_loop);
+        });
         self.enter_wait();
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        self.enter_dispatch();
-        self.inner.suspended(event_loop);
+        self.leave_wait();
+        info_span!("ui_event_loop_suspended").in_scope(|| {
+            self.inner.suspended(event_loop);
+        });
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
-        self.enter_dispatch();
-        self.inner.exiting(event_loop);
+        self.leave_wait();
+        info_span!("ui_event_loop_exiting").in_scope(|| {
+            self.inner.exiting(event_loop);
+        });
         #[cfg(feature = "tracy")]
         {
-            self.dispatch_span.take();
             self.waiting_span.take();
         }
     }
 
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
-        self.enter_dispatch();
-        self.inner.memory_warning(event_loop);
+        self.leave_wait();
+        info_span!("ui_event_loop_memory_warning").in_scope(|| {
+            self.inner.memory_warning(event_loop);
+        });
     }
 }
 
