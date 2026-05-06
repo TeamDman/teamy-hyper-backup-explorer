@@ -142,7 +142,7 @@ if (-not (Get-Command tracy-profiler.exe -ErrorAction SilentlyContinue)) {
 }
 
 if (-not $QueryArgs -or $QueryArgs.Count -eq 0) {
-	$QueryArgs = @("cache", "show")
+	$QueryArgs = @()
 }
 
 Write-Host "Capture: $capturePath"
@@ -169,7 +169,7 @@ Start-Sleep -Seconds 1
 try {
 	Write-Host "Running: cargo run --release --features tracy -- $($QueryArgs -join ' ')"
 	$commandStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-	cargo run --release --features tracy -- @QueryArgs --log-filter debug
+	cargo run --release --features tracy -- @QueryArgs --log-filter trace
 	$commandStopwatch.Stop()
 	$commandElapsed = $commandStopwatch.Elapsed
 	Write-Host "Traced command time: $(Format-Elapsed $commandElapsed)"
@@ -200,6 +200,10 @@ if (Get-Command tracy-profiler.exe -ErrorAction SilentlyContinue) {
 }
 
 $overallStopwatch.Stop()
+
+Write-Host "CSV from tracy-csvexport.exe $capturePath"
+tracy-csvexport.exe $capturePath
+
 Write-Host "Timing summary:"
 Write-Host "  capture launch: $(Format-Elapsed $captureLaunchElapsed)"
 if ($commandElapsed) {

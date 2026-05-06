@@ -40,7 +40,7 @@ pub struct Cli {
 
     /// The command to run.
     #[facet(args::subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 impl PartialEq for Cli {
@@ -51,15 +51,21 @@ impl PartialEq for Cli {
 }
 
 impl Cli {
+    fn command_or_default(self) -> Command {
+        self.command.unwrap_or(Command::Ui(UiArgs { bkpi_path: None }))
+    }
+
     /// # Errors
     ///
     /// This function will return an error if the tokio runtime cannot be built or if the command fails.
     pub fn invoke(self) -> eyre::Result<()> {
+        let command = self.command_or_default();
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .wrap_err("Failed to build tokio runtime")?;
-        runtime.block_on(async move { self.command.invoke().await })?;
+        runtime.block_on(async move { command.invoke().await })?;
         Ok(())
     }
 }
@@ -92,5 +98,26 @@ impl Command {
             Command::Ui(args) => args.invoke(),
             Command::Validate(args) => args.invoke().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use super::Command;
+    use super::UiArgs;
+
+    #[test]
+    fn defaults_missing_subcommand_to_ui() {
+        let cli: Cli = figue::from_slice(&[]).unwrap();
+        assert_eq!(cli.command, None);
+        assert_eq!(cli.command_or_default(), Command::Ui(UiArgs { bkpi_path: None }));
+    }
+
+    #[test]
+    fn parses_global_flags_without_a_subcommand() {
+        let cli: Cli = figue::from_slice(&["--log-filter", "trace"]).unwrap();
+        assert_eq!(cli.global_args.log_filter.as_deref(), Some("trace"));
+        assert_eq!(cli.command, None);
     }
 }

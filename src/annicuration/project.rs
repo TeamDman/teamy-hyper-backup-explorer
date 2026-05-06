@@ -48,6 +48,15 @@ pub struct AnnicurationProjectConfig {
 pub struct AnnicurationProjectUiState {
     pub backup_tree_expanded_paths: Vec<String>,
     pub backup_tree_scroll_offset_px: u32,
+    pub panel_layout: Option<AnnicurationPanelLayoutNode>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AnnicurationPanelLayoutNode {
+    pub variant: String,
+    pub pane: Option<String>,
+    pub kind: Option<String>,
+    pub children: Option<Vec<AnnicurationPanelLayoutNode>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
@@ -89,6 +98,11 @@ pub enum ProjectEvent {
         occurred_at: String,
         indication: String,
     },
+    IndicationPresetRenamed {
+        occurred_at: String,
+        old_indication: String,
+        new_indication: String,
+    },
     DecompressIndicationAdded {
         occurred_at: String,
         indication: String,
@@ -102,6 +116,12 @@ pub enum ProjectEvent {
         virtual_path: String,
         indication: String,
         polarity: IndicationPolarity,
+        source_bkpi_path: PathBuf,
+    },
+    IndicationCleared {
+        occurred_at: String,
+        virtual_path: String,
+        indication: String,
         source_bkpi_path: PathBuf,
     },
     EnsureDecompressed {
@@ -343,6 +363,19 @@ impl AnnicurationProject {
         Ok(true)
     }
 
+    pub fn set_panel_layout(
+        &mut self,
+        panel_layout: Option<AnnicurationPanelLayoutNode>,
+    ) -> Result<bool> {
+        if self.config.ui_state.panel_layout == panel_layout {
+            return Ok(false);
+        }
+
+        self.config.ui_state.panel_layout = panel_layout;
+        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+        Ok(true)
+    }
+
     /// # Errors
     ///
     /// This function will return an error if `indication` is not a valid Windows
@@ -357,6 +390,54 @@ impl AnnicurationProject {
         self.append_event(&ProjectEvent::IndicationPresetAdded {
             occurred_at: now_timestamp(),
             indication: indication.to_string(),
+        })
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the new preset name is invalid or if
+    /// config/event persistence fails.
+    pub fn rename_indication_preset(&mut self, old_indication: &str, new_indication: &str) -> Result<()> {
+        validate_indication(new_indication)?;
+        let old_normalized = normalize_indication(old_indication);
+        let new_normalized = normalize_indication(new_indication);
+        if old_normalized == new_normalized {
+            if let Some(existing) = self
+                .config
+                .indication_presets
+                .iter_mut()
+                .find(|existing| normalize_indication(existing) == old_normalized)
+                && existing != new_indication
+            {
+                *existing = new_indication.to_string();
+                write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+            }
+            return Ok(());
+        }
+        ensure!(
+            !contains_indication(&self.config.indication_presets, new_indication),
+            "Duplicate indication: {new_indication}"
+        );
+
+        let Some(existing) = self
+            .config
+            .indication_presets
+            .iter_mut()
+            .find(|existing| normalize_indication(existing) == old_normalized)
+        else {
+            return Ok(());
+        };
+        *existing = new_indication.to_string();
+        for configured in &mut self.config.decompress_indications {
+            if normalize_indication(configured) == old_normalized {
+                *configured = new_indication.to_string();
+            }
+        }
+        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
+        self.append_event(&ProjectEvent::IndicationPresetRenamed {
+            occurred_at: now_timestamp(),
+            old_indication: old_indication.to_string(),
+            new_indication: new_indication.to_string(),
         })
     }
 
@@ -429,6 +510,25 @@ impl AnnicurationProject {
             virtual_path: virtual_path.render(),
             indication: indication.to_string(),
             polarity,
+            source_bkpi_path,
+        })
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if event persistence fails.
+    pub fn clear_indication(
+        &mut self,
+        virtual_path: &VirtualPath,
+        indication: &str,
+        source_bkpi_path: &Path,
+    ) -> Result<()> {
+        validate_indication(indication)?;
+        let source_bkpi_path = canonicalize_existing_file(source_bkpi_path)?;
+        self.append_event(&ProjectEvent::IndicationCleared {
+            occurred_at: now_timestamp(),
+            virtual_path: virtual_path.render(),
+            indication: indication.to_string(),
             source_bkpi_path,
         })
     }
@@ -524,6 +624,19 @@ impl EventProjection {
                 );
         }
 
+        if let ProjectEvent::IndicationCleared {
+            virtual_path,
+            indication,
+            ..
+        } = event
+            && let Some(indications) = self.latest_indications.get_mut(virtual_path)
+        {
+            indications.remove(&normalize_indication(indication));
+            if indications.is_empty() {
+                self.latest_indications.remove(virtual_path);
+            }
+        }
+
         if let Some(virtual_path) = event.virtual_path() {
             self.events_by_virtual_path
                 .entry(virtual_path.to_string())
@@ -538,12 +651,14 @@ impl ProjectEvent {
     pub fn virtual_path(&self) -> Option<&str> {
         match self {
             Self::IndicationChanged { virtual_path, .. }
+            | Self::IndicationCleared { virtual_path, .. }
             | Self::EnsureDecompressed { virtual_path, .. }
             | Self::EnsureDecompressedFailed { virtual_path, .. } => Some(virtual_path),
             Self::ProjectCreated { .. }
             | Self::BackupOpened { .. }
             | Self::IndicationPresetAdded { .. }
             | Self::IndicationPresetRemoved { .. }
+            | Self::IndicationPresetRenamed { .. }
             | Self::DecompressIndicationAdded { .. }
             | Self::DecompressIndicationRemoved { .. } => None,
         }
@@ -759,6 +874,18 @@ pub fn ensure_decompressed_output(
     archive: &crate::hyper::BackupArchive,
     request: &EnsureDecompressedRequest,
 ) -> Result<EnsureDecompressedOutcome> {
+    ensure_decompressed_output_cancellable(archive, request, || false)
+}
+
+/// # Errors
+///
+/// This function will return an error if the source cannot be read from the
+/// backup, the destination cannot be written, or the operation is cancelled.
+pub fn ensure_decompressed_output_cancellable(
+    archive: &crate::hyper::BackupArchive,
+    request: &EnsureDecompressedRequest,
+    should_cancel: impl FnMut() -> bool,
+) -> Result<EnsureDecompressedOutcome> {
     if request.output_path.exists() {
         return Ok(EnsureDecompressedOutcome {
             virtual_path: request.virtual_path.clone(),
@@ -771,7 +898,7 @@ pub fn ensure_decompressed_output(
         std::fs::create_dir_all(parent)
             .wrap_err_with(|| format!("Failed to create {}", parent.display()))?;
     }
-    let bytes = archive.read_virtual_file_bytes(&request.virtual_path)?;
+    let bytes = archive.read_virtual_file_bytes_cancellable(&request.virtual_path, should_cancel)?;
     std::fs::write(&request.output_path, &bytes)
         .wrap_err_with(|| format!("Failed to write {}", request.output_path.display()))?;
     Ok(EnsureDecompressedOutcome {
@@ -851,6 +978,24 @@ fn replay_config_events(config: &mut AnnicurationProjectConfig, events: &[Projec
                     .indication_presets
                     .retain(|existing| normalize_indication(existing) != normalize_indication(indication));
             }
+            ProjectEvent::IndicationPresetRenamed {
+                old_indication,
+                new_indication,
+                ..
+            } => {
+                if let Some(existing) = config
+                    .indication_presets
+                    .iter_mut()
+                    .find(|existing| normalize_indication(existing) == normalize_indication(old_indication))
+                {
+                    *existing = new_indication.clone();
+                }
+                for configured in &mut config.decompress_indications {
+                    if normalize_indication(configured) == normalize_indication(old_indication) {
+                        *configured = new_indication.clone();
+                    }
+                }
+            }
             ProjectEvent::DecompressIndicationAdded { indication, .. } => {
                 if !contains_indication(&config.decompress_indications, indication) {
                     config.decompress_indications.push(indication.clone());
@@ -864,6 +1009,7 @@ fn replay_config_events(config: &mut AnnicurationProjectConfig, events: &[Projec
             ProjectEvent::ProjectCreated { .. }
             | ProjectEvent::BackupOpened { .. }
             | ProjectEvent::IndicationChanged { .. }
+            | ProjectEvent::IndicationCleared { .. }
             | ProjectEvent::EnsureDecompressed { .. }
             | ProjectEvent::EnsureDecompressedFailed { .. } => {}
         }
@@ -1074,6 +1220,100 @@ mod tests {
     }
 
     #[test]
+    fn reopening_project_restores_panel_layout_state() {
+        let dir = tempdir().expect("tempdir should work");
+        let project_path = dir.path().join("project");
+        std::fs::create_dir(&project_path).expect("project dir should create");
+
+        let mut project = AnnicurationProject::create(&project_path).expect("project create should work");
+        let changed = project
+            .set_panel_layout(Some(AnnicurationPanelLayoutNode {
+                variant: "container".to_string(),
+                pane: None,
+                kind: Some("horizontal".to_string()),
+                children: Some(vec![
+                    AnnicurationPanelLayoutNode {
+                        variant: "pane".to_string(),
+                        pane: Some("backup_tree".to_string()),
+                        kind: None,
+                        children: None,
+                    },
+                    AnnicurationPanelLayoutNode {
+                        variant: "pane".to_string(),
+                        pane: Some("preview_workspace".to_string()),
+                        kind: None,
+                        children: None,
+                    },
+                ]),
+            }))
+            .expect("panel layout write should work");
+
+        assert!(changed);
+
+        let reopened = AnnicurationProject::open(&project_path).expect("reopen should work");
+        assert_eq!(
+            reopened.config().ui_state.panel_layout,
+            Some(AnnicurationPanelLayoutNode {
+                variant: "container".to_string(),
+                pane: None,
+                kind: Some("horizontal".to_string()),
+                children: Some(vec![
+                    AnnicurationPanelLayoutNode {
+                        variant: "pane".to_string(),
+                        pane: Some("backup_tree".to_string()),
+                        kind: None,
+                        children: None,
+                    },
+                    AnnicurationPanelLayoutNode {
+                        variant: "pane".to_string(),
+                        pane: Some("preview_workspace".to_string()),
+                        kind: None,
+                        children: None,
+                    },
+                ]),
+            })
+        );
+    }
+
+    #[test]
+    fn rename_preset_and_clear_indication_persist_across_reopen() {
+        let dir = tempdir().expect("tempdir should work");
+        let backup_path = dir.path().join("source.bkpi");
+        let project_path = dir.path().join("project");
+        std::fs::create_dir(&project_path).expect("project dir should create");
+        std::fs::write(&backup_path, "bkpi").expect("backup placeholder should write");
+
+        let mut project = AnnicurationProject::create(&project_path).expect("project create should work");
+        let virtual_path = VirtualPath::default()
+            .resolve("/album")
+            .expect("path should parse");
+
+        project
+            .rename_indication_preset("keep", "archive")
+            .expect("rename should work");
+        project
+            .change_indication(
+                &virtual_path,
+                "archive",
+                IndicationPolarity::Applied,
+                &backup_path,
+            )
+            .expect("indication write should work");
+        project
+            .clear_indication(&virtual_path, "archive", &backup_path)
+            .expect("clear should work");
+
+        let reopened = AnnicurationProject::open(&project_path).expect("reopen should work");
+        assert!(reopened.config().indication_presets.iter().any(|preset| preset == "archive"));
+        assert!(
+            reopened
+                .projection()
+                .indications_for_path(&virtual_path)
+                .is_none_or(BTreeMap::is_empty)
+        );
+    }
+
+    #[test]
     fn projection_tracks_latest_indication_by_case_insensitive_identity() {
         let mut projection = EventProjection::default();
         let source = PathBuf::from("C:/backup/SynologyHyperBackup.bkpi");
@@ -1103,5 +1343,29 @@ mod tests {
 
         assert_eq!(projected.display_indication, "keep");
         assert_eq!(projected.polarity, IndicationPolarity::Negated);
+    }
+
+    #[test]
+    fn projection_removes_indication_after_clear_event() {
+        let mut projection = EventProjection::default();
+        let source = PathBuf::from("C:/backup/SynologyHyperBackup.bkpi");
+        projection.apply(&ProjectEvent::IndicationChanged {
+            occurred_at: now_timestamp(),
+            virtual_path: "/album".to_string(),
+            indication: "Keep".to_string(),
+            polarity: IndicationPolarity::Applied,
+            source_bkpi_path: source.clone(),
+        });
+        projection.apply(&ProjectEvent::IndicationCleared {
+            occurred_at: now_timestamp(),
+            virtual_path: "/album".to_string(),
+            indication: "keep".to_string(),
+            source_bkpi_path: source,
+        });
+
+        let path = VirtualPath::default()
+            .resolve("/album")
+            .expect("path should parse");
+        assert!(projection.indications_for_path(&path).is_none());
     }
 }

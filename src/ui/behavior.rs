@@ -1,3 +1,4 @@
+use crate::annicuration::AnnicurationPanelLayoutNode;
 use crate::annicuration::AnnicurationProjectConfig;
 use crate::annicuration::EnsureDecompressedRequest;
 use crate::annicuration::EventProjection;
@@ -20,6 +21,7 @@ use crate::ui::state::SelectedEntry;
 use crate::ui::state::SelectionRequest;
 use crate::ui::state::VisibleTreeEntry;
 use eframe::egui;
+use std::collections::BTreeSet;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -44,6 +46,31 @@ impl HyperBackupUiPane {
             Self::ExtractionQueue => "Extraction Queue",
             Self::FileTypes => "File Types",
             Self::Inspector => "Inspector",
+        }
+    }
+
+    fn key(&self) -> &'static str {
+        match self {
+            Self::BackupTree => "backup_tree",
+            Self::PreviewWorkspace => "preview_workspace",
+            Self::Indications => "indications",
+            Self::IndicatedItems => "indicated_items",
+            Self::ExtractionQueue => "extraction_queue",
+            Self::FileTypes => "file_types",
+            Self::Inspector => "inspector",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "backup_tree" => Some(Self::BackupTree),
+            "preview_workspace" => Some(Self::PreviewWorkspace),
+            "indications" => Some(Self::Indications),
+            "indicated_items" => Some(Self::IndicatedItems),
+            "extraction_queue" => Some(Self::ExtractionQueue),
+            "file_types" => Some(Self::FileTypes),
+            "inspector" => Some(Self::Inspector),
+            _ => None,
         }
     }
 }
@@ -102,6 +129,8 @@ pub struct HyperBackupUiBehavior<'a> {
     projection: Option<&'a EventProjection>,
     queue_snapshot: Option<&'a DecompressionQueueSnapshot>,
     preview_target: Option<&'a PreviewDisplayTarget>,
+    warming_preview_paths: &'a BTreeSet<String>,
+    cached_preview_paths: &'a BTreeSet<String>,
     file_type_summary: Option<&'a FileTypeSummary>,
     file_type_loading: bool,
     file_type_error: Option<&'a str>,
@@ -117,6 +146,8 @@ impl<'a> HyperBackupUiBehavior<'a> {
         projection: Option<&'a EventProjection>,
         queue_snapshot: Option<&'a DecompressionQueueSnapshot>,
         preview_target: Option<&'a PreviewDisplayTarget>,
+        warming_preview_paths: &'a BTreeSet<String>,
+        cached_preview_paths: &'a BTreeSet<String>,
         file_type_summary: Option<&'a FileTypeSummary>,
         file_type_loading: bool,
         file_type_error: Option<&'a str>,
@@ -130,6 +161,8 @@ impl<'a> HyperBackupUiBehavior<'a> {
             projection,
             queue_snapshot,
             preview_target,
+            warming_preview_paths,
+            cached_preview_paths,
             file_type_summary,
             file_type_loading,
             file_type_error,
@@ -150,10 +183,25 @@ pub enum HyperBackupUiAction {
         path: VirtualPath,
         entry: DirectoryEntry,
     },
+    WarmVisiblePreviewCandidate {
+        path: VirtualPath,
+        entry: DirectoryEntry,
+    },
     ChangeIndication {
         virtual_paths: Vec<VirtualPath>,
         indication: String,
         polarity: IndicationPolarity,
+    },
+    ClearIndication {
+        virtual_paths: Vec<VirtualPath>,
+        indication: String,
+    },
+    AddIndicationPreset {
+        indication: String,
+    },
+    RenameIndicationPreset {
+        old_indication: String,
+        new_indication: String,
     },
     ToggleDecompressIndication {
         indication: String,
@@ -203,6 +251,9 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                     self.archive,
                     self.state.backup_tree_mut(),
                     self.backup_tree_flatten_loading,
+                    self.project_config.map(|config| config.indication_presets.as_slice()),
+                    self.warming_preview_paths,
+                    self.cached_preview_paths,
                     self.actions,
                 );
             }
@@ -323,11 +374,96 @@ pub fn create_default_tree() -> egui_tiles::Tree<HyperBackupUiPane> {
     egui_tiles::Tree::new("teamy_hyper_backup_explorer_ui", root, tiles)
 }
 
+pub fn capture_tree_layout(
+    tree: &egui_tiles::Tree<HyperBackupUiPane>,
+) -> Option<AnnicurationPanelLayoutNode> {
+    fn node_from_tile(
+        tree: &egui_tiles::Tree<HyperBackupUiPane>,
+        tile_id: egui_tiles::TileId,
+    ) -> AnnicurationPanelLayoutNode {
+        match tree.tiles.get(tile_id) {
+            Some(egui_tiles::Tile::Pane(pane)) => AnnicurationPanelLayoutNode {
+                variant: "pane".to_string(),
+                pane: Some(pane.key().to_string()),
+                kind: None,
+                children: None,
+            },
+            Some(egui_tiles::Tile::Container(container)) => AnnicurationPanelLayoutNode {
+                variant: "container".to_string(),
+                pane: None,
+                kind: Some(
+                    match container.kind() {
+                        egui_tiles::ContainerKind::Tabs => "tabs",
+                        egui_tiles::ContainerKind::Horizontal => "horizontal",
+                        egui_tiles::ContainerKind::Vertical => "vertical",
+                        egui_tiles::ContainerKind::Grid => "grid",
+                    }
+                    .to_string(),
+                ),
+                children: Some(
+                    container
+                        .children()
+                        .map(|child| node_from_tile(tree, *child))
+                        .collect(),
+                ),
+            },
+            None => AnnicurationPanelLayoutNode {
+                variant: "container".to_string(),
+                pane: None,
+                kind: Some("tabs".to_string()),
+                children: Some(Vec::new()),
+            },
+        }
+    }
+
+    Some(node_from_tile(tree, tree.root()?))
+}
+
+pub fn restore_tree_from_layout(
+    tree_id: impl Into<egui::Id>,
+    layout: &AnnicurationPanelLayoutNode,
+) -> egui_tiles::Tree<HyperBackupUiPane> {
+    fn build(
+        node: &AnnicurationPanelLayoutNode,
+        tiles: &mut egui_tiles::Tiles<HyperBackupUiPane>,
+    ) -> egui_tiles::TileId {
+        if node.variant == "pane" {
+            let pane = node
+                .pane
+                .as_deref()
+                .and_then(HyperBackupUiPane::from_key)
+                .unwrap_or(HyperBackupUiPane::BackupTree);
+            tiles.insert_pane(pane)
+        } else {
+            let child_ids = node
+                .children
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|child| build(child, tiles))
+                .collect::<Vec<_>>();
+            match node.kind.as_deref().unwrap_or("tabs") {
+                "horizontal" => tiles.insert_horizontal_tile(child_ids),
+                "vertical" => tiles.insert_vertical_tile(child_ids),
+                "grid" => tiles.insert_grid_tile(child_ids),
+                _ => tiles.insert_tab_tile(child_ids),
+            }
+        }
+    }
+
+    let mut tiles = egui_tiles::Tiles::default();
+    let root = build(layout, &mut tiles);
+    egui_tiles::Tree::new(tree_id, root, tiles)
+}
+
 fn draw_backup_tree_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
     tree_state: &mut BackupTreeState,
     flatten_loading: bool,
+    indication_presets: Option<&[String]>,
+    warming_preview_paths: &BTreeSet<String>,
+    cached_preview_paths: &BTreeSet<String>,
     actions: &mut Vec<HyperBackupUiAction>,
 ) {
     let root = VirtualPath::default();
@@ -391,7 +527,17 @@ fn draw_backup_tree_pane(
             }
 
             for visible_entry in &visible_entries {
-                draw_tree_row(ui, archive, tree_state, &visible_entries, visible_entry, actions);
+                draw_tree_row(
+                    ui,
+                    archive,
+                    tree_state,
+                    &visible_entries,
+                    visible_entry,
+                    indication_presets,
+                    warming_preview_paths,
+                    cached_preview_paths,
+                    actions,
+                );
             }
         });
     tree_state.set_scroll_offset_y(output.state.offset.y);
@@ -714,6 +860,8 @@ fn draw_preview_workspace_pane(
     // ui[impl preview.shows-most-recent-selection]
     ui.group(|ui| {
         ui.set_min_height(260.0);
+        let preview_target_ready = preview_target
+            .is_some_and(|target| preview_cache.has_cached_result(target.path()));
         if let Some(preview_target) = preview_target {
             let title = match preview_target.source() {
                 PreviewDisplaySource::Selection => "Focused preview",
@@ -724,9 +872,19 @@ fn draw_preview_workspace_pane(
         } else {
             ui.label("Focused preview");
         }
-        if preview_target.is_none_or(|target| target.source() == PreviewDisplaySource::Selection)
-            && let Some(pending_selection_path) = pending_selection_path
-        {
+        if let Some(preview_target) = preview_target {
+            if !preview_target_ready {
+                let message = match preview_target.source() {
+                    PreviewDisplaySource::Selection => {
+                        format!("Loading preview for {}", preview_target.path().render())
+                    }
+                    PreviewDisplaySource::Hover => {
+                        format!("Prefetching hover preview for {}", preview_target.path().render())
+                    }
+                };
+                ui.small(message);
+            }
+        } else if let Some(pending_selection_path) = pending_selection_path {
             ui.small(format!("Loading preview for {pending_selection_path}"));
         }
         if preview_target.is_none() && let Some(selection) = latest_selection {
@@ -1054,17 +1212,14 @@ fn draw_indication_controls(
     let Some(project_config) = project_config else {
         return;
     };
-    let selected_files = selected_entries
-        .iter()
-        .filter(|entry| entry.entry().kind == EntryKind::File)
-        .collect::<Vec<_>>();
+    let selected_items = selected_entries.iter().collect::<Vec<_>>();
     ui.label(format!(
-        "Indications apply to {} selected file(s)",
-        selected_files.len()
+        "Indications apply to {} selected item(s)",
+        selected_items.len()
     ));
     ui.horizontal_wrapped(|ui| {
         for indication in &project_config.indication_presets {
-            let state = aggregate_indication_state(&selected_files, indication, projection);
+            let state = aggregate_indication_state(&selected_items, indication, projection);
             let mut button = egui::Button::new(indication);
             button = match state {
                 AggregateIndicationState::AllApplied => button.fill(ui.visuals().selection.bg_fill),
@@ -1077,11 +1232,11 @@ fn draw_indication_controls(
                 AggregateIndicationState::None => button,
             };
             let response = ui
-                .add_enabled(!selected_files.is_empty(), button)
-                .on_hover_text("Left-click apply. Right-click negate.");
+                .add_enabled(!selected_items.is_empty(), button)
+                .on_hover_text("Left-click apply. Middle-click clear. Right-click negate.");
             if response.clicked_by(egui::PointerButton::Primary) {
                 actions.push(HyperBackupUiAction::ChangeIndication {
-                    virtual_paths: selected_files
+                    virtual_paths: selected_items
                         .iter()
                         .map(|entry| entry.path().clone())
                         .collect(),
@@ -1089,9 +1244,18 @@ fn draw_indication_controls(
                     polarity: IndicationPolarity::Applied,
                 });
             }
+            if response.clicked_by(egui::PointerButton::Middle) {
+                actions.push(HyperBackupUiAction::ClearIndication {
+                    virtual_paths: selected_items
+                        .iter()
+                        .map(|entry| entry.path().clone())
+                        .collect(),
+                    indication: indication.clone(),
+                });
+            }
             if response.clicked_by(egui::PointerButton::Secondary) {
                 actions.push(HyperBackupUiAction::ChangeIndication {
-                    virtual_paths: selected_files
+                    virtual_paths: selected_items
                         .iter()
                         .map(|entry| entry.path().clone())
                         .collect(),
@@ -1101,6 +1265,9 @@ fn draw_indication_controls(
             }
         }
     });
+
+    ui.separator();
+    draw_indication_management_controls(ui, &project_config.indication_presets, actions);
 }
 
 fn draw_projected_indications(
@@ -1132,20 +1299,20 @@ enum AggregateIndicationState {
 }
 
 fn aggregate_indication_state(
-    selected_files: &[&SelectedEntry],
+    selected_items: &[&SelectedEntry],
     indication: &str,
     projection: Option<&EventProjection>,
 ) -> AggregateIndicationState {
     let Some(projection) = projection else {
         return AggregateIndicationState::None;
     };
-    if selected_files.is_empty() {
+    if selected_items.is_empty() {
         return AggregateIndicationState::None;
     }
     let mut applied = 0;
     let mut negated = 0;
     let mut unknown = 0;
-    for entry in selected_files {
+    for entry in selected_items {
         match projection
             .indications_for_path(entry.path())
             .and_then(|indications| {
@@ -1158,15 +1325,69 @@ fn aggregate_indication_state(
             None => unknown += 1,
         }
     }
-    if applied == selected_files.len() {
+    if applied == selected_items.len() {
         AggregateIndicationState::AllApplied
-    } else if negated == selected_files.len() {
+    } else if negated == selected_items.len() {
         AggregateIndicationState::AllNegated
-    } else if unknown == selected_files.len() {
+    } else if unknown == selected_items.len() {
         AggregateIndicationState::None
     } else {
         AggregateIndicationState::Mixed
     }
+}
+
+fn draw_indication_management_controls(
+    ui: &mut egui::Ui,
+    indication_presets: &[String],
+    actions: &mut Vec<HyperBackupUiAction>,
+) {
+    ui.collapsing("Manage indications", |ui| {
+        ui.horizontal(|ui| {
+            let add_id = ui.make_persistent_id("indication_add_text");
+            let mut add_text = ui
+                .data_mut(|data| data.get_persisted::<String>(add_id))
+                .unwrap_or_default();
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut add_text)
+                    .hint_text("New indication")
+                    .desired_width(180.0),
+            );
+            let should_add = ui.button("Add").clicked()
+                || (response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    && !add_text.trim().is_empty());
+            if should_add {
+                actions.push(HyperBackupUiAction::AddIndicationPreset {
+                    indication: add_text.trim().to_string(),
+                });
+                add_text.clear();
+            }
+            ui.data_mut(|data| data.insert_persisted(add_id, add_text));
+        });
+
+        for indication in indication_presets {
+            ui.horizontal(|ui| {
+                let rename_id = ui.make_persistent_id(format!("rename_indication::{indication}"));
+                let mut rename_text = ui
+                    .data_mut(|data| data.get_persisted::<String>(rename_id))
+                    .unwrap_or_else(|| indication.clone());
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut rename_text).desired_width(180.0),
+                );
+                let should_rename = ui.button("Rename").clicked()
+                    || (response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        && rename_text.trim() != indication);
+                if should_rename {
+                    actions.push(HyperBackupUiAction::RenameIndicationPreset {
+                        old_indication: indication.clone(),
+                        new_indication: rename_text.trim().to_string(),
+                    });
+                }
+                ui.data_mut(|data| data.insert_persisted(rename_id, rename_text));
+            });
+        }
+    });
 }
 
 fn draw_tree_row(
@@ -1175,6 +1396,9 @@ fn draw_tree_row(
     tree_state: &mut BackupTreeState,
     _visible_entries: &[VisibleTreeEntry],
     visible_entry: &VisibleTreeEntry,
+    indication_presets: Option<&[String]>,
+    warming_preview_paths: &BTreeSet<String>,
+    cached_preview_paths: &BTreeSet<String>,
     actions: &mut Vec<HyperBackupUiAction>,
 ) {
     let selection_request = ui.input(|input| SelectionRequest {
@@ -1204,6 +1428,8 @@ fn draw_tree_row(
         let size_fraction = tree_state.sibling_size_fraction(visible_entry.path(), visible_entry.entry());
         let selected = tree_state.is_selected(visible_entry.path());
         let pending = tree_state.is_pending_selection(visible_entry.path());
+        let prefetched = cached_preview_paths.contains(&visible_entry.path().render());
+        let warming = warming_preview_paths.contains(&visible_entry.path().render());
         let desired_size = egui::vec2(
             ui.available_width(),
             ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button)),
@@ -1219,6 +1445,18 @@ fn draw_tree_row(
                     rect,
                     2.0,
                     ui.visuals().warn_fg_color.gamma_multiply(0.18),
+                );
+            } else if prefetched {
+                ui.painter().rect_filled(
+                    rect,
+                    2.0,
+                    egui::Color32::from_rgb(104, 74, 164).gamma_multiply(0.34),
+                );
+            } else if warming {
+                ui.painter().rect_filled(
+                    rect,
+                    2.0,
+                    egui::Color32::from_rgb(84, 55, 122).gamma_multiply(0.28),
                 );
             } else if response.hovered() {
                 ui.painter().rect_filled(
@@ -1238,6 +1476,10 @@ fn draw_tree_row(
                     ui.visuals().selection.bg_fill.gamma_multiply(0.8)
                 } else if pending {
                     ui.visuals().warn_fg_color.gamma_multiply(0.4)
+                } else if prefetched {
+                    egui::Color32::from_rgb(157, 110, 235).gamma_multiply(0.55)
+                } else if warming {
+                    egui::Color32::from_rgb(132, 85, 196).gamma_multiply(0.45)
                 } else {
                     ui.visuals().widgets.active.weak_bg_fill.gamma_multiply(0.7)
                 };
@@ -1248,6 +1490,10 @@ fn draw_tree_row(
                 ui.visuals().selection.stroke.color
             } else if pending {
                 ui.visuals().warn_fg_color
+            } else if prefetched {
+                egui::Color32::from_rgb(232, 219, 255)
+            } else if warming {
+                egui::Color32::from_rgb(210, 182, 255)
             } else {
                 ui.visuals().text_color()
             };
@@ -1268,8 +1514,41 @@ fn draw_tree_row(
             });
         }
 
+        response.context_menu(|ui| {
+            if let Some(indication_presets) = indication_presets {
+                if indication_presets.is_empty() {
+                    ui.label("No indications configured.");
+                } else {
+                    ui.label("Apply indication");
+                    ui.separator();
+                    for indication in indication_presets {
+                        if ui.button(indication).clicked() {
+                            actions.push(HyperBackupUiAction::ChangeIndication {
+                                virtual_paths: vec![visible_entry.path().clone()],
+                                indication: indication.clone(),
+                                polarity: IndicationPolarity::Applied,
+                            });
+                            ui.close();
+                        }
+                    }
+                }
+            } else {
+                ui.label("Open a project to apply indications.");
+            }
+        });
+
         if response.hovered() && visible_entry.entry().kind == EntryKind::File {
             actions.push(HyperBackupUiAction::HoverPreviewCandidate {
+                path: visible_entry.path().clone(),
+                entry: visible_entry.entry().clone(),
+            });
+        }
+
+        if ui.is_rect_visible(rect)
+            && visible_entry.entry().kind == EntryKind::File
+            && is_previewable_image_name(&visible_entry.entry().name)
+        {
+            actions.push(HyperBackupUiAction::WarmVisiblePreviewCandidate {
                 path: visible_entry.path().clone(),
                 entry: visible_entry.entry().clone(),
             });

@@ -1071,14 +1071,37 @@ fn parse_aux_second_level_layout_e(raw: &[u8]) -> Option<BucketEntryCandidate> {
     {
         let bucket_id = u32::from(raw[13]);
         let packed_cursor = u32::from_be_bytes([0, raw[14], raw[15], raw[16]]);
-        let cursor_base = bucket_id.checked_add(4)?.checked_shl(16)? | 0x1720;
-        let bucket_index_offset = packed_cursor
-            .checked_sub(cursor_base)?
-            .checked_div(0x1D)?
-            .checked_mul(0x20)?;
+        if let Some(cursor_base) = bucket_id.checked_add(4).and_then(|value| value.checked_shl(16))
+        {
+            let cursor_base = cursor_base | 0x1720;
+            if let Some(bucket_index_offset) = packed_cursor
+                .checked_sub(cursor_base)
+                .and_then(|value| value.checked_div(0x1D))
+                .and_then(|value| value.checked_mul(0x20))
+            {
+                return Some(BucketEntryCandidate {
+                    bucket_segment_id: u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                    bucket_id,
+                    bucket_index_offset,
+                    flags: raw[8],
+                    entry_layout: BucketIndexEntryLayout::LayoutD32,
+                });
+            }
+        }
+    }
+
+    if raw[0..4] == [0, 0, 0, 1]
+        && raw[8] != 0
+        && raw[9..13].iter().all(|byte| *byte == 0)
+        && raw[13] != 0
+        && raw[14] != 0
+        && raw[17..].iter().all(|byte| *byte == 0)
+    {
+        let cursor = u32::from(u16::from_be_bytes([raw[15], raw[16]]));
+        let bucket_index_offset = cursor.checked_add(0x1F)? & !0x1F;
         return Some(BucketEntryCandidate {
-            bucket_segment_id: u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]),
-            bucket_id,
+            bucket_segment_id: u32::from(raw[14]),
+            bucket_id: u32::from(raw[13]),
             bucket_index_offset,
             flags: raw[8],
             entry_layout: BucketIndexEntryLayout::LayoutD32,
@@ -1787,6 +1810,45 @@ mod tests {
                 bucket_segment_id: 1,
                 bucket_id: 57,
                 bucket_index_offset: 0x0000_F6A0,
+                flags: 0x01,
+                entry_layout: BucketIndexEntryLayout::LayoutD32,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_aux_second_level_layout_e_segment_swizzled_variant() {
+        let raw = [
+            0x00, 0x00, 0x00, 0x01, 0xD5, 0xBB, 0x3A, 0xEE, 0x01, 0x00, 0x00, 0x00, 0x00, 0x39,
+            0x0F, 0xA4, 0xEF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        assert_eq!(
+            parse_aux_second_level_layout_e(&raw),
+            Some(BucketEntryCandidate {
+                bucket_segment_id: 15,
+                bucket_id: 57,
+                bucket_index_offset: 0x0000_A500,
+                flags: 0x01,
+                entry_layout: BucketIndexEntryLayout::LayoutD32,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_aux_second_level_layout_e_segment_swizzled_variant_cursor_advances_by_32_byte_records(
+    ) {
+        let raw = [
+            0x00, 0x00, 0x00, 0x01, 0x8D, 0xD3, 0x76, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x00, 0x39,
+            0x0F, 0xA5, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        assert_eq!(
+            parse_aux_second_level_layout_e(&raw),
+            Some(BucketEntryCandidate {
+                bucket_segment_id: 15,
+                bucket_id: 57,
+                bucket_index_offset: 0x0000_A520,
                 flags: 0x01,
                 entry_layout: BucketIndexEntryLayout::LayoutD32,
             })

@@ -242,6 +242,18 @@ impl BackupArchive {
     pub fn read_virtual_file_bytes(&self, source: &VirtualPath) -> Result<Vec<u8>> {
         crate::hyper::extract::read_virtual_file_bytes(self, source)
     }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the source file cannot be
+    /// resolved, extraction fails, or the operation is cancelled.
+    pub fn read_virtual_file_bytes_cancellable(
+        &self,
+        source: &VirtualPath,
+        should_cancel: impl FnMut() -> bool,
+    ) -> Result<Vec<u8>> {
+        crate::hyper::extract::read_virtual_file_bytes_cancellable(self, source, should_cancel)
+    }
 }
 
 impl BackupStatus {

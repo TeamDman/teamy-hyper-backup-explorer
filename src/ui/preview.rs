@@ -9,8 +9,13 @@ use eyre::Context;
 use image::DynamicImage;
 use image::RgbaImage;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+#[cfg(feature = "tracy")]
+use tracing::debug_span;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -71,7 +76,37 @@ pub enum LoadedPreviewResult {
     UnsupportedType(String),
     TooLarge { size: u64, max_size: u64 },
     Error(String),
+    Cancelled,
     Image(LoadedPreviewImage),
+}
+
+#[derive(Clone, Debug)]
+pub struct PreviewCancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Default for PreviewCancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreviewCancellationToken {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for PreviewCache {
@@ -128,6 +163,15 @@ impl PreviewCache {
         self.entries
             .get(&path.render())
             .is_some_and(|entry| entry.result.is_some())
+    }
+
+    #[must_use]
+    pub fn cached_result_paths(&self) -> BTreeSet<String> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.result.is_some())
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     pub fn cached_result(&mut self, path: &VirtualPath) -> Option<PreviewLoadResult> {
@@ -213,6 +257,11 @@ impl PreviewCache {
                 (None, 0, PreviewLoadResult::TooLarge { size, max_size })
             }
             LoadedPreviewResult::Error(error) => (None, 0, PreviewLoadResult::Error(error)),
+            LoadedPreviewResult::Cancelled => (
+                None,
+                0,
+                PreviewLoadResult::Error("Preview load cancelled".to_string()),
+            ),
             LoadedPreviewResult::Image(image) => {
                 let texture = ctx.load_texture(
                     format!("preview:{key}"),
@@ -309,11 +358,23 @@ impl PreviewCache {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn load_preview_result(
     archive: &BackupArchive,
     path: &VirtualPath,
     entry: &DirectoryEntry,
     max_texture_side: usize,
+) -> LoadedPreviewResult {
+    load_preview_result_cancellable(archive, path, entry, max_texture_side, None)
+}
+
+#[cfg_attr(feature = "tracy", tracing::instrument(level = "debug", skip_all))]
+pub fn load_preview_result_cancellable(
+    archive: &BackupArchive,
+    path: &VirtualPath,
+    entry: &DirectoryEntry,
+    max_texture_side: usize,
+    cancel: Option<&PreviewCancellationToken>,
 ) -> LoadedPreviewResult {
     if entry.kind != EntryKind::File {
         return LoadedPreviewResult::Directory;
@@ -332,12 +393,32 @@ pub fn load_preview_result(
         };
     }
 
-    let bytes = match archive.read_virtual_file_bytes(path) {
+    if cancel.is_some_and(PreviewCancellationToken::is_cancelled) {
+        return LoadedPreviewResult::Cancelled;
+    }
+
+    let bytes = match archive.read_virtual_file_bytes_cancellable(path, || {
+        cancel.is_some_and(PreviewCancellationToken::is_cancelled)
+    }) {
         Ok(bytes) => Arc::<[u8]>::from(bytes),
         Err(error) => return LoadedPreviewResult::Error(error.to_string()),
     };
 
-    match decode_image(&entry.name, bytes.as_ref(), max_texture_side) {
+    if cancel.is_some_and(PreviewCancellationToken::is_cancelled) {
+        return LoadedPreviewResult::Cancelled;
+    }
+
+    let decoded = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("decode_preview_image").entered();
+        decode_image(&entry.name, bytes.as_ref(), max_texture_side)
+    };
+
+    if cancel.is_some_and(PreviewCancellationToken::is_cancelled) {
+        return LoadedPreviewResult::Cancelled;
+    }
+
+    match decoded {
         Ok((color_image, image_size)) => LoadedPreviewResult::Image(LoadedPreviewImage {
             byte_len: bytes.len(),
             bytes,
