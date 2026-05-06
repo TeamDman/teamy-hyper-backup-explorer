@@ -482,7 +482,7 @@ fn decode_image(
     let rgba = {
         #[cfg(feature = "tracy")]
         let _span = debug_span!("convert_dynamic_image_to_rgba8").entered();
-        decoded.to_rgba8()
+        decoded.into_rgba8()
     };
     let image_size = [rgba.width() as usize, rgba.height() as usize];
 

@@ -10,7 +10,7 @@ use crate::hyper::index::read_continuation_chunk_ref_entry;
 use crate::hyper::index::read_file_chunk_record;
 use crate::hyper::index::read_virtual_file_record;
 use crate::hyper::index::resolve_aux_chunk_ref;
-use crate::hyper::index::resolve_chunk_ref;
+use crate::hyper::index::resolve_chunk_ref_cancellable;
 use crate::hyper::sqlite::CandidateChunkManifest;
 use crate::hyper::sqlite::CandidateChunkManifestSource;
 use crate::hyper::sqlite::CandidateChunkRecord;
@@ -276,10 +276,11 @@ fn copy_primary_chunk_refs<W: Write>(
         let resolved = {
             #[cfg(feature = "tracy")]
             let _span = debug_span!("resolve_chunk_ref").entered();
-            match resolve_chunk_ref(
+            match resolve_chunk_ref_cancellable(
                 copy_state.chunk_index_dir,
                 copy_state.bucket_data_dir,
                 chunk_ref,
+                || (copy_state.should_cancel)(),
             ) {
                 Ok(resolved) => resolved,
                 Err(error) => {
@@ -491,7 +492,7 @@ fn read_verified_chunk_bytes<W: Write>(
 }
 
 fn resolve_file_indirected_candidate_chunk<W: Write>(
-    copy_state: &CopyState<'_, W>,
+    copy_state: &mut CopyState<'_, W>,
     candidate_window: Option<&CandidateChunkWindow>,
 ) -> Result<Option<CandidateResolvedChunk>> {
     let Some(candidate_window) = candidate_window else {
@@ -504,10 +505,11 @@ fn resolve_file_indirected_candidate_chunk<W: Write>(
         return Ok(None);
     }
 
-    let resolved = match resolve_chunk_ref(
+    let resolved = match resolve_chunk_ref_cancellable(
         copy_state.chunk_index_dir,
         copy_state.bucket_data_dir,
         candidate_window.current.chunk_ref,
+        || (copy_state.should_cancel)(),
     )? {
         ChunkRefResolution::Data(resolved) => resolved,
         ChunkRefResolution::Skip => {
@@ -1462,10 +1464,11 @@ fn copy_chunk_index_descriptor_run<W: Write>(
     mut chunk_ref: u64,
 ) -> Result<u64> {
     while remaining != 0 {
-        let resolved = resolve_chunk_ref(
+        let resolved = resolve_chunk_ref_cancellable(
             copy_state.chunk_index_dir,
             copy_state.bucket_data_dir,
             chunk_ref,
+            || (copy_state.should_cancel)(),
         )?;
         remaining = match resolved {
             ChunkRefResolution::Data(resolved) => {

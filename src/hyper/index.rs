@@ -306,6 +306,34 @@ pub fn resolve_chunk_ref(
     bucket_data_dir: &Path,
     chunk_ref: u64,
 ) -> Result<ChunkRefResolution> {
+    resolve_chunk_ref_cancellable(chunk_index_dir, bucket_data_dir, chunk_ref, || false)
+}
+
+/// # Errors
+///
+/// This function will return an error if chunk resolution is cancelled or if the
+/// chunk descriptor bytes cannot be resolved into a concrete bucket entry.
+pub fn resolve_chunk_ref_cancellable(
+    chunk_index_dir: &Path,
+    bucket_data_dir: &Path,
+    chunk_ref: u64,
+    mut should_cancel: impl FnMut() -> bool,
+) -> Result<ChunkRefResolution> {
+    resolve_chunk_ref_with_cancel(
+        chunk_index_dir,
+        bucket_data_dir,
+        chunk_ref,
+        &mut should_cancel,
+    )
+}
+
+fn resolve_chunk_ref_with_cancel<F: FnMut() -> bool>(
+    chunk_index_dir: &Path,
+    bucket_data_dir: &Path,
+    chunk_ref: u64,
+    should_cancel: &mut F,
+) -> Result<ChunkRefResolution> {
+    check_chunk_ref_cancelled(chunk_ref, should_cancel)?;
     let raw = read_chunk_index_descriptor_bytes(chunk_index_dir, chunk_ref)?;
 
     if let Some(resolved) = parse_segmented_aux_direct_descriptor(&raw)
@@ -332,10 +360,12 @@ pub fn resolve_chunk_ref(
         return Ok(ChunkRefResolution::Data(resolved));
     }
 
+    check_chunk_ref_cancelled(chunk_ref, should_cancel)?;
     if let Some(second_level_ref) = parse_aux_indirect_descriptor_ref(&raw)
         && let Ok(second_level) =
             read_chunk_index_descriptor_bytes(chunk_index_dir, second_level_ref)
     {
+        check_chunk_ref_cancelled(chunk_ref, should_cancel)?;
         if let Some(resolved) = parse_segmented_aux_direct_descriptor(&second_level)
             .and_then(|candidate| resolve_segmented_bucket_entry(bucket_data_dir, candidate))
         {
@@ -364,12 +394,24 @@ pub fn resolve_chunk_ref(
             return Ok(ChunkRefResolution::Data(resolved));
         }
 
-        if let Some(resolved) = scan_bucket_entry_candidates(bucket_data_dir, &second_level) {
+        if let Some(resolved) =
+            scan_bucket_entry_candidates_cancellable(bucket_data_dir, &second_level, should_cancel)
+        {
             return Ok(ChunkRefResolution::Data(resolved));
         }
     }
 
     bail!("Unsupported chunk descriptor at offset {chunk_ref}")
+}
+
+fn check_chunk_ref_cancelled<F: FnMut() -> bool>(
+    chunk_ref: u64,
+    should_cancel: &mut F,
+) -> Result<()> {
+    if should_cancel() {
+        bail!("operation cancelled while resolving chunk ref 0x{chunk_ref:X}");
+    }
+    Ok(())
 }
 
 /// # Errors
@@ -1250,11 +1292,22 @@ fn normalize_bucket_entry_candidate(
 }
 
 fn scan_bucket_entry_candidates(bucket_data_dir: &Path, raw: &[u8]) -> Option<ResolvedChunkRef> {
+    scan_bucket_entry_candidates_cancellable(bucket_data_dir, raw, &mut || false)
+}
+
+fn scan_bucket_entry_candidates_cancellable<F: FnMut() -> bool>(
+    bucket_data_dir: &Path,
+    raw: &[u8],
+    should_cancel: &mut F,
+) -> Option<ResolvedChunkRef> {
     if raw.len() < 5 {
         return None;
     }
 
     for start in 0..=(raw.len() - 5) {
+        if should_cancel() {
+            return None;
+        }
         let bucket_id = u32::from(raw[start]);
         let bucket_index_offset = u32::from_be_bytes([
             raw[start + 1],

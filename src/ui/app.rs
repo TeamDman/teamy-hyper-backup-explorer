@@ -59,8 +59,19 @@ use tokio::task::JoinSet;
 #[cfg(feature = "tracy")]
 use tracing::debug_span;
 use tracing::info_span;
+#[cfg(feature = "tracy")]
+use tracing::span::EnteredSpan;
+use winit::application::ApplicationHandler;
+use winit::event::DeviceEvent;
+use winit::event::DeviceId;
+use winit::event::StartCause;
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::EventLoop;
+use winit::window::WindowId;
 
 const HOVER_PREFETCH_DELAY_SECONDS: f64 = 0.2;
+const UI_BACKGROUND_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
 fn max_running_preview_jobs() -> usize {
     available_parallelism().map_or(4, std::num::NonZeroUsize::get)
@@ -85,7 +96,11 @@ pub fn run_ui(initial_archive: Option<BackupArchive>) -> eyre::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let event_loop = EventLoop::<eframe::UserEvent>::with_user_event()
+        .build()
+        .map_err(|error| eyre!("Failed to build UI event loop: {error}"))?;
+
+    let app = eframe::create_native(
         &title,
         native_options,
         Box::new(move |_cc| {
@@ -97,8 +112,116 @@ pub fn run_ui(initial_archive: Option<BackupArchive>) -> eyre::Result<()> {
                 background_runtime,
             )))
         }),
-    )
-    .map_err(|error| eyre!("Failed to run eframe: {error}"))
+        &event_loop,
+    );
+
+    event_loop
+        .run_app(&mut TracedUiEventLoop::new(app))
+        .map_err(|error| eyre!("Failed to run UI event loop: {error}"))
+}
+
+struct TracedUiEventLoop<'a> {
+    inner: eframe::EframeWinitApplication<'a>,
+    #[cfg(feature = "tracy")]
+    waiting_span: Option<EnteredSpan>,
+    #[cfg(feature = "tracy")]
+    dispatch_span: Option<EnteredSpan>,
+}
+
+impl<'a> TracedUiEventLoop<'a> {
+    fn new(inner: eframe::EframeWinitApplication<'a>) -> Self {
+        Self {
+            inner,
+            #[cfg(feature = "tracy")]
+            waiting_span: None,
+            #[cfg(feature = "tracy")]
+            dispatch_span: None,
+        }
+    }
+
+    #[cfg(feature = "tracy")]
+    fn enter_dispatch(&mut self) {
+        self.waiting_span.take();
+        if self.dispatch_span.is_none() {
+            self.dispatch_span = Some(info_span!("ui_event_loop_dispatch").entered());
+        }
+    }
+
+    #[cfg(feature = "tracy")]
+    fn enter_wait(&mut self) {
+        self.dispatch_span.take();
+        if self.waiting_span.is_none() {
+            self.waiting_span = Some(info_span!("ui_event_loop_wait").entered());
+        }
+    }
+
+    #[cfg(not(feature = "tracy"))]
+    fn enter_dispatch(&mut self) {}
+
+    #[cfg(not(feature = "tracy"))]
+    fn enter_wait(&mut self) {}
+}
+
+impl ApplicationHandler<eframe::UserEvent> for TracedUiEventLoop<'_> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.enter_dispatch();
+        self.inner.resumed(event_loop);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        self.enter_dispatch();
+        self.inner.window_event(event_loop, window_id, event);
+    }
+
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        self.enter_dispatch();
+        self.inner.new_events(event_loop, cause);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: eframe::UserEvent) {
+        self.enter_dispatch();
+        self.inner.user_event(event_loop, event);
+    }
+
+    fn device_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        self.enter_dispatch();
+        self.inner.device_event(event_loop, device_id, event);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.inner.about_to_wait(event_loop);
+        self.enter_wait();
+    }
+
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.enter_dispatch();
+        self.inner.suspended(event_loop);
+    }
+
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.enter_dispatch();
+        self.inner.exiting(event_loop);
+        #[cfg(feature = "tracy")]
+        {
+            self.dispatch_span.take();
+            self.waiting_span.take();
+        }
+    }
+
+    fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
+        self.enter_dispatch();
+        self.inner.memory_warning(event_loop);
+    }
 }
 
 #[derive(Debug)]
@@ -129,7 +252,11 @@ impl UiBackgroundRuntime {
 impl Drop for UiBackgroundRuntime {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
+            // Do not use process::exit to dodge runtime shutdown here.
+            // We need normal process teardown so the tracing/tracy pipeline can flush
+            // outstanding capture data to tracy-capture.exe before the process exits.
+            // Give background work a short grace period, then detach anything still running.
+            runtime.shutdown_timeout(UI_BACKGROUND_RUNTIME_SHUTDOWN_TIMEOUT);
         }
     }
 }
@@ -379,17 +506,77 @@ impl HyperBackupUiApp {
 
 impl eframe::App for HyperBackupUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_project_open();
-        self.poll_preview_results(ctx);
-        self.poll_backup_tree_discovery();
-        self.poll_persisted_tree_restore();
-        self.poll_file_types();
-        self.sync_backup_tree_flatten_discovery();
-        self.handle_history_pointer_buttons(ctx);
-        self.handle_random_selection_hotkey(ctx);
-        self.preview_load.hover_seen_this_frame = false;
-        self.preview_load.visible_candidates.clear();
+        self.handle_close_request(ctx);
+        self.poll_frame_background_updates(ctx);
+        self.process_frame_inputs(ctx);
+        self.prepare_preview_candidates();
+        self.build_frame_ui(ctx);
 
+        #[cfg(feature = "tracy")]
+        tracing::info!(message = "finished frame", tracy.frame_mark = true);
+
+        self.finish_frame(ctx);
+        if self.preview_load.pending_selection.is_some()
+            || self.preview_load.hover_candidate.is_some()
+            || self.preview_load.has_active_jobs()
+            || self.file_types.loading
+            || self.backup_tree_discovery.loading
+            || self.persisted_tree_restore.loading
+            || self.project_open.is_loading()
+        {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_background_workers();
+    }
+}
+
+impl HyperBackupUiApp {
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            info_span!("frame_handle_close_request").in_scope(|| {
+                self.cancel_background_workers();
+            });
+        }
+    }
+
+    fn poll_frame_background_updates(&mut self, ctx: &egui::Context) {
+        info_span!("frame_poll_background_updates").in_scope(|| {
+            self.poll_project_open();
+            self.poll_preview_results(ctx);
+            self.poll_backup_tree_discovery();
+            self.poll_persisted_tree_restore();
+            self.poll_file_types();
+            self.poll_decompression_results();
+        });
+    }
+
+    fn process_frame_inputs(&mut self, ctx: &egui::Context) {
+        info_span!("frame_process_inputs").in_scope(|| {
+            self.sync_backup_tree_flatten_discovery();
+            self.handle_history_pointer_buttons(ctx);
+            self.handle_random_selection_hotkey(ctx);
+        });
+    }
+
+    fn prepare_preview_candidates(&mut self) {
+        info_span!("frame_prepare_preview_candidates").in_scope(|| {
+            self.preview_load.hover_seen_this_frame = false;
+            self.preview_load.visible_candidates.clear();
+        });
+    }
+
+    fn build_frame_ui(&mut self, ctx: &egui::Context) {
+        info_span!("frame_build_ui").in_scope(|| {
+            self.build_top_panel(ctx);
+            self.build_status_panel(ctx);
+            self.build_central_panel(ctx);
+        });
+    }
+
+    fn build_top_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 let project_label = self.project.as_ref().map_or_else(
@@ -421,7 +608,9 @@ impl eframe::App for HyperBackupUiApp {
                 });
             });
         });
+    }
 
+    fn build_status_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_panel").show(ctx, |ui| {
             if let Some(message) = &self.status_message {
                 ui.label(message);
@@ -429,7 +618,9 @@ impl eframe::App for HyperBackupUiApp {
                 ui.label("Ready");
             }
         });
+    }
 
+    fn build_central_panel(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| match (&self.project, &self.archive) {
             (None, _) => draw_project_picker(ui, self),
             (Some(_), None) => draw_backup_picker(ui, self),
@@ -457,31 +648,26 @@ impl eframe::App for HyperBackupUiApp {
                     &mut actions,
                 );
                 self.tree.ui(&mut behavior, ui);
-                self.apply_ui_actions(ctx, actions);
-                self.drive_hover_prefetch(ctx);
-                self.cancel_stale_preview_jobs();
-                self.spawn_preview_jobs(ctx);
+                info_span!("frame_apply_ui_actions").in_scope(|| {
+                    self.apply_ui_actions(ctx, actions);
+                });
+                info_span!("frame_schedule_preview_work").in_scope(|| {
+                    self.drive_hover_prefetch(ctx);
+                    self.cancel_stale_preview_jobs();
+                    self.spawn_preview_jobs(ctx);
+                });
             }
         });
+    }
 
-        #[cfg(feature = "tracy")]
-        tracing::info!(message = "finished frame", tracy.frame_mark = true);
-
-        self.persist_panel_layout_state();
-        self.persist_backup_tree_view_state();
-
-        self.poll_decompression_results();
-        self.spawn_decompression_jobs();
-        if self.preview_load.pending_selection.is_some()
-            || self.preview_load.hover_candidate.is_some()
-            || self.preview_load.has_active_jobs()
-            || self.file_types.loading
-            || self.backup_tree_discovery.loading
-            || self.persisted_tree_restore.loading
-            || self.project_open.is_loading()
-        {
-            ctx.request_repaint_after(Duration::from_millis(33));
-        }
+    fn finish_frame(&mut self, _ctx: &egui::Context) {
+        info_span!("frame_persist_ui_state").in_scope(|| {
+            self.persist_panel_layout_state();
+            self.persist_backup_tree_view_state();
+        });
+        info_span!("frame_schedule_decompression_work").in_scope(|| {
+            self.spawn_decompression_jobs();
+        });
     }
 }
 

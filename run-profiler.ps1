@@ -116,6 +116,38 @@ function Stop-TracyCaptureGracefully {
 	return $shutdownStopwatch.Elapsed
 }
 
+function Show-TracyCsvRanking {
+	param(
+		[Parameter(Mandatory = $true)]
+		[string]$CapturePath,
+		[Parameter(Mandatory = $true)]
+		[string]$Label,
+		[switch]$SelfTime,
+		[ValidateSet("TotalPercent", "Mean")]
+		[string]$SortBy = "TotalPercent",
+		[int]$Top = 50
+	)
+
+	$exportArgs = @("--sep=&")
+	if ($SelfTime) {
+		$exportArgs += "--self"
+	}
+	$exportArgs += $CapturePath
+
+	$rows = tracy-csvexport.exe @exportArgs | ConvertFrom-Csv -Delimiter "&"
+	$sorted = switch ($SortBy) {
+		"Mean" {
+			$rows | Sort-Object -Descending -Property { [double]$_.total_ns / [double]$_.counts }
+		}
+		default {
+			$rows | Sort-Object -Descending -Property { [double]$_.total_perc }
+		}
+	}
+
+	Write-Host $Label
+	$sorted | Select-Object -First $Top | ConvertTo-Csv -QuoteFields @()
+}
+
 $overallStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $captureLaunchElapsed = $null
 $commandElapsed = $null
@@ -201,8 +233,9 @@ if (Get-Command tracy-profiler.exe -ErrorAction SilentlyContinue) {
 
 $overallStopwatch.Stop()
 
-Write-Host "CSV from tracy-csvexport.exe $capturePath"
-tracy-csvexport.exe $capturePath
+# Show-TracyCsvRanking -CapturePath $capturePath -Label "CSV top 50 inclusive by total %" -Top 50
+Show-TracyCsvRanking -CapturePath $capturePath -Label "CSV top 50 self time by total %" -SelfTime -Top 50
+# Show-TracyCsvRanking -CapturePath $capturePath -Label "CSV top 25 self time by mean" -SelfTime -SortBy Mean -Top 25
 
 Write-Host "Timing summary:"
 Write-Host "  capture launch: $(Format-Elapsed $captureLaunchElapsed)"
