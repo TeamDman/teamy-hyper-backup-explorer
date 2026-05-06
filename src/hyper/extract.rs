@@ -26,6 +26,7 @@ use lz4_flex::block::decompress_size_prepended;
 use lz4_flex::block::decompress_with_dict;
 use md5::Digest;
 use md5::Md5;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt::Write as FmtWrite;
 use std::fs;
@@ -220,6 +221,7 @@ fn write_virtual_file_to_writer<W: Write>(
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output,
@@ -321,6 +323,7 @@ struct CopyState<'a, W: Write> {
     next_candidate_record_index: usize,
     next_candidate_logical_offset: u64,
     alternate_stream_plan: Option<AlternateLogicalStreamPlan>,
+    alternate_stream_index: AlternateStreamIndexCache,
     descriptor_recovery_plan: Option<CandidateDescriptorRecoveryPlan>,
     lz4_dict: Vec<u8>,
     output: &'a mut W,
@@ -355,6 +358,19 @@ struct CandidateDescriptorRecoveryPlan {
     bucket_segment_id: u32,
     bucket_id: u32,
     bucket_index_offset: u32,
+}
+
+#[derive(Debug, Default)]
+struct AlternateStreamIndexCache {
+    files: Option<Vec<AlternateStreamIndexFile>>,
+    bytes_by_index: HashMap<usize, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AlternateStreamIndexFile {
+    path: PathBuf,
+    bucket_segment_id: u32,
+    bucket_id: u32,
 }
 
 impl CandidateChunkWindow {
@@ -943,19 +959,23 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
     resolved: &ResolvedChunkRef,
     candidate_window: Option<&CandidateChunkWindow>,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(candidate_window) = candidate_window else {
-        return Ok(None);
+    let candidate_window = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("alternate_logical_stream_quick_checks").entered();
+
+        let Some(candidate_window) = candidate_window else {
+            return Ok(None);
+        };
+        if copy_state.candidate_manifest.as_ref().is_some_and(|manifest| {
+            manifest.source == CandidateChunkManifestSource::FileIndirection
+        }) {
+            return Ok(None);
+        }
+        if !chunk_might_use_alternate_logical_stream(resolved, Some(candidate_window)) {
+            return Ok(None);
+        }
+        candidate_window
     };
-    if copy_state
-        .candidate_manifest
-        .as_ref()
-        .is_some_and(|manifest| manifest.source == CandidateChunkManifestSource::FileIndirection)
-    {
-        return Ok(None);
-    }
-    if !chunk_might_use_alternate_logical_stream(resolved, Some(candidate_window)) {
-        return Ok(None);
-    }
 
     let manifest = copy_state
         .candidate_manifest
@@ -963,35 +983,48 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
         .expect("candidate window implies a candidate manifest");
     let logical_offset = copy_state.candidate_logical_prefix_len(candidate_window);
     if let Some(plan) = copy_state.alternate_stream_plan.clone() {
-        if let Some(bytes) = read_alternate_stream_chunk_bytes(
-            copy_state.bucket_data_dir,
-            manifest,
-            logical_offset,
-            candidate_window,
-            &plan,
-        )? {
+        let bytes = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("alternate_logical_stream_read_cached_plan").entered();
+            read_alternate_stream_chunk_bytes(
+                copy_state.bucket_data_dir,
+                manifest,
+                logical_offset,
+                candidate_window,
+                &plan,
+            )?
+        };
+        if let Some(bytes) = bytes {
             return Ok(Some(bytes));
         }
         copy_state.alternate_stream_plan = None;
     }
 
-    let Some(plan) =
+    let Some(plan) = ({
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("alternate_logical_stream_build_plan").entered();
         build_alternate_stream_plan(
             copy_state.bucket_data_dir,
+            &mut copy_state.alternate_stream_index,
             manifest,
             logical_offset,
             candidate_window,
         )?
+    })
     else {
         return Ok(None);
     };
-    let Some(bytes) = read_alternate_stream_chunk_bytes(
-        copy_state.bucket_data_dir,
-        manifest,
-        logical_offset,
-        candidate_window,
-        &plan,
-    )?
+    let Some(bytes) = ({
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("alternate_logical_stream_read_new_plan").entered();
+        read_alternate_stream_chunk_bytes(
+            copy_state.bucket_data_dir,
+            manifest,
+            logical_offset,
+            candidate_window,
+            &plan,
+        )?
+    })
     else {
         return Ok(None);
     };
@@ -1016,22 +1049,34 @@ fn read_alternate_stream_chunk_bytes(
     let bucket_path = bucket_data_dir
         .join(plan.bucket_segment_id.to_string())
         .join(format!("{}.bucket", plan.bucket_id));
-    let Ok(metadata) = fs::metadata(&bucket_path) else {
-        return Ok(None);
-    };
-    if bucket_end > metadata.len() {
-        return Ok(None);
+    {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("alternate_logical_stream_check_bucket_bounds").entered();
+        let Ok(metadata) = fs::metadata(&bucket_path) else {
+            return Ok(None);
+        };
+        if bucket_end > metadata.len() {
+            return Ok(None);
+        }
     }
 
-    let bytes = read_bucket_chunk_bytes(
-        bucket_data_dir,
-        plan.bucket_segment_id,
-        plan.bucket_id,
-        u32::try_from(bucket_offset).wrap_err("alternate logical stream offset exceeds u32")?,
-        candidate_window.current.logical_size,
-    )?;
-    if Md5::digest(&bytes).as_slice() != candidate_window.current.md5 {
-        return Ok(None);
+    let bytes = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("alternate_logical_stream_read_bucket_bytes").entered();
+        read_bucket_chunk_bytes(
+            bucket_data_dir,
+            plan.bucket_segment_id,
+            plan.bucket_id,
+            u32::try_from(bucket_offset).wrap_err("alternate logical stream offset exceeds u32")?,
+            candidate_window.current.logical_size,
+        )?
+    };
+    {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("alternate_logical_stream_verify_md5").entered();
+        if Md5::digest(&bytes).as_slice() != candidate_window.current.md5 {
+            return Ok(None);
+        }
     }
 
     Ok(Some(bytes))
@@ -1075,27 +1120,43 @@ fn resolved_matches_candidate_record(
 
 fn build_alternate_stream_plan(
     bucket_data_dir: &Path,
+    cache: &mut AlternateStreamIndexCache,
     _manifest: &CandidateChunkManifest,
     logical_offset: u64,
     candidate_window: &CandidateChunkWindow,
 ) -> Result<Option<AlternateLogicalStreamPlan>> {
-    for index_path in collect_pool_index_files(bucket_data_dir)? {
-        let index_bytes = fs::read(&index_path)
-            .wrap_err_with(|| format!("Failed to read {}", index_path.display()))?;
-        if let Some(offset) = find_matching_alternate_record_offsets(&index_bytes, candidate_window)
-            .into_iter()
-            .next()
-        {
+    if cache.files.is_none() {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("alternate_logical_stream_collect_index_files").entered();
+        cache.files = Some(collect_pool_index_files(bucket_data_dir)?);
+    }
+    let index_files = cache
+        .files
+        .as_ref()
+        .expect("alternate stream index files should be initialized");
+    for (index_file_index, index_file) in index_files.iter().enumerate() {
+        let index_bytes = if let Some(index_bytes) = cache.bytes_by_index.get(&index_file_index) {
+            index_bytes
+        } else {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("alternate_logical_stream_read_index_file").entered();
+            let index_bytes = fs::read(&index_file.path)
+                .wrap_err_with(|| format!("Failed to read {}", index_file.path.display()))?;
+            cache.bytes_by_index.insert(index_file_index, index_bytes);
+            cache
+                .bytes_by_index
+                .get(&index_file_index)
+                .expect("alternate stream index bytes should have just been cached")
+        };
+        if let Some(offset) = find_first_matching_alternate_record_offset(&index_bytes, candidate_window) {
             let record = parse_pool_index_record(&index_bytes[offset..offset + 32])?;
-            let (bucket_segment_id, bucket_id) =
-                parse_pool_index_file_identity(bucket_data_dir, &index_path)?;
             let Some(stream_base_offset) = u64::from(record.bucket_offset).checked_sub(logical_offset)
             else {
                 continue;
             };
             return Ok(Some(AlternateLogicalStreamPlan {
-                bucket_segment_id,
-                bucket_id,
+                bucket_segment_id: index_file.bucket_segment_id,
+                bucket_id: index_file.bucket_id,
                 stream_base_offset,
             }));
         }
@@ -1103,7 +1164,7 @@ fn build_alternate_stream_plan(
     Ok(None)
 }
 
-fn collect_pool_index_files(pool_root: &Path) -> Result<Vec<PathBuf>> {
+fn collect_pool_index_files(pool_root: &Path) -> Result<Vec<AlternateStreamIndexFile>> {
     let mut files = Vec::new();
     let mut pending = vec![pool_root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -1116,24 +1177,28 @@ fn collect_pool_index_files(pool_root: &Path) -> Result<Vec<PathBuf>> {
             if file_type.is_dir() {
                 pending.push(path);
             } else if path.extension() == Some(OsStr::new("index")) {
-                files.push(path);
+                let (bucket_segment_id, bucket_id) = parse_pool_index_file_identity(pool_root, &path)?;
+                files.push(AlternateStreamIndexFile {
+                    path,
+                    bucket_segment_id,
+                    bucket_id,
+                });
             }
         }
     }
-    files.sort();
+    files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
 }
 
-fn find_matching_alternate_record_offsets(
+fn find_first_matching_alternate_record_offset(
     index_bytes: &[u8],
     candidate_window: &CandidateChunkWindow,
-) -> Vec<usize> {
+) -> Option<usize> {
     const INDEX_RECORD_LEN: usize = 32;
     if index_bytes.len() < INDEX_RECORD_LEN {
-        return Vec::new();
+        return None;
     }
 
-    let mut offsets = Vec::new();
     for offset in (0..=index_bytes.len() - INDEX_RECORD_LEN).step_by(INDEX_RECORD_LEN) {
         let Ok(record) = parse_pool_index_record(&index_bytes[offset..offset + INDEX_RECORD_LEN])
         else {
@@ -1164,9 +1229,9 @@ fn find_matching_alternate_record_offsets(
             }
         }
 
-        offsets.push(offset);
+        return Some(offset);
     }
-    offsets
+    None
 }
 
 fn parse_pool_index_file_identity(pool_root: &Path, index_path: &Path) -> Result<(u32, u32)> {

@@ -1,6 +1,7 @@
 mod app;
 mod behavior;
 mod cr2_preview;
+mod detached_worker_pool;
 mod preview;
 mod state;
 

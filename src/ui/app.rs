@@ -27,6 +27,7 @@ use crate::ui::behavior::TreeViewId;
 use crate::ui::behavior::capture_tree_layout;
 use crate::ui::behavior::create_default_tree;
 use crate::ui::behavior::restore_tree_from_layout;
+use crate::ui::detached_worker_pool::DetachedWorkerPool;
 use crate::ui::preview::LoadedPreviewResult;
 use crate::ui::preview::PreviewCancellationToken;
 use crate::ui::preview::is_previewable_image_name;
@@ -53,9 +54,6 @@ use std::sync::mpsc::TryRecvError;
 use std::thread;
 use std::thread::available_parallelism;
 use std::time::Duration;
-use tokio::runtime::Handle;
-use tokio::runtime::Runtime;
-use tokio::task::JoinSet;
 #[cfg(feature = "tracy")]
 use tracing::debug_span;
 use tracing::info_span;
@@ -225,36 +223,18 @@ impl ApplicationHandler<eframe::UserEvent> for TracedUiEventLoop<'_> {
 
 #[derive(Debug)]
 struct UiBackgroundRuntime {
-    runtime: Option<Runtime>,
-    handle: Handle,
+    workers: DetachedWorkerPool,
 }
 
 impl UiBackgroundRuntime {
     fn new() -> eyre::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("teamy-ui-bg")
-            .build()
-            .map_err(|error| eyre!("Failed to build UI background runtime: {error}"))?;
-        let handle = runtime.handle().clone();
         Ok(Self {
-            runtime: Some(runtime),
-            handle,
+            workers: DetachedWorkerPool::new(max_running_preview_jobs(), "teamy-ui-bg")?,
         })
     }
 
-    fn handle(&self) -> &Handle {
-        &self.handle
-    }
-}
-
-impl Drop for UiBackgroundRuntime {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            // Detach outstanding blocking jobs so UI shutdown does not stall.
-            // Cooperative cancellation still runs first via begin_shutdown().
-            runtime.shutdown_background();
-        }
+    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        self.workers.spawn(job);
     }
 }
 
@@ -898,14 +878,30 @@ struct SelectionHistoryEvent {
     entries: Vec<SelectedEntry>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct DecompressionQueueState {
     projection: DecompressionQueueProjection,
     running: BTreeMap<PathBuf, RunningDecompressionJob>,
     completed: Vec<DecompressionJobSummary>,
-    join_set: JoinSet<DecompressionJobResult>,
+    result_sender: Sender<DecompressionJobResult>,
+    result_receiver: Receiver<DecompressionJobResult>,
     paused: bool,
     concurrency_limit: usize,
+}
+
+impl Default for DecompressionQueueState {
+    fn default() -> Self {
+        let (result_sender, result_receiver) = mpsc::channel();
+        Self {
+            projection: DecompressionQueueProjection::default(),
+            running: BTreeMap::new(),
+            completed: Vec::new(),
+            result_sender,
+            result_receiver,
+            paused: false,
+            concurrency_limit: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1501,7 +1497,7 @@ impl HyperBackupUiApp {
 
                 let worker_archive = archive.clone();
                 let result_sender = self.preview_load.result_sender.clone();
-                self.background_runtime.handle().spawn_blocking(move || {
+                self.background_runtime.spawn(move || {
                     let () = {
                         #[cfg(feature = "tracy")]
                         let _span = debug_span!("load_preview_job").entered();
@@ -1690,7 +1686,6 @@ impl HyperBackupUiApp {
         for running_job in self.queue.running.values() {
             running_job.cancel.cancel();
         }
-        self.queue.join_set.abort_all();
         self.queue.paused = true;
     }
 
@@ -2061,27 +2056,24 @@ impl HyperBackupUiApp {
                 },
             );
             let archive = archive.clone();
-            self.queue.join_set.spawn_blocking_on(
-                move || {
-                    let result = ensure_decompressed_output_cancellable(&archive, &request, || {
-                        cancel.is_cancelled()
-                    });
-                    DecompressionJobResult { request, result }
-                },
-                self.background_runtime.handle(),
-            );
+            let result_sender = self.queue.result_sender.clone();
+            self.background_runtime.spawn(move || {
+                let result = ensure_decompressed_output_cancellable(&archive, &request, || {
+                    cancel.is_cancelled()
+                });
+                let _ = result_sender.send(DecompressionJobResult { request, result });
+            });
         }
     }
 
     fn poll_decompression_results(&mut self) {
         loop {
-            let Some(join_result) = self.queue.join_set.try_join_next() else {
-                break;
-            };
-            match join_result {
+            match self.queue.result_receiver.try_recv() {
                 Ok(job_result) => self.handle_decompression_result(job_result),
-                Err(error) => {
-                    self.status_message = Some(format!("Decompression worker failed: {error}"));
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.status_message = Some("Decompression worker channel disconnected".to_string());
+                    break;
                 }
             }
         }
