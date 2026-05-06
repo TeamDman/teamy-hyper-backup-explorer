@@ -143,6 +143,10 @@ pub struct HyperBackupUiBehavior<'a> {
 }
 
 impl<'a> HyperBackupUiBehavior<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "behavior construction wires together all pane dependencies in one place"
+    )]
     pub fn new(
         archive: &'a BackupArchive,
         state: &'a mut HyperBackupUiState,
@@ -355,7 +359,7 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                     preview_cache,
                     preview_cache_stats,
                     self.projection,
-                )
+                );
             }
         }
 
@@ -473,6 +477,10 @@ pub fn restore_tree_from_layout(
     egui_tiles::Tree::new(tree_id, root, tiles)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tree pane rendering needs the active tree state, filters, preview state, and action sink"
+)]
 fn draw_backup_tree_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
@@ -560,6 +568,10 @@ fn draw_backup_tree_pane(
     tree_state.set_scroll_offset_y(output.state.offset.y);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "queue pane rendering keeps the full queue control flow in one place"
+)]
 fn draw_extraction_queue_pane(
     ui: &mut egui::Ui,
     project_config: Option<&AnnicurationProjectConfig>,
@@ -741,7 +753,7 @@ fn build_indicated_item_roots(projection: &EventProjection) -> BTreeMap<String, 
             let indication_key = normalize_indication(&projected.display_indication);
             roots
                 .entry(indication_key)
-                .or_insert_with(|| IndicatedItemNode::default())
+                .or_insert_with(IndicatedItemNode::default)
                 .insert_path(&path);
         }
     }
@@ -791,7 +803,7 @@ fn draw_indicated_item_node(
         egui::CollapsingHeader::new(name)
             .default_open(false)
             .show(ui, |ui| {
-                draw_indicated_item_node(ui, archive, tree_state, child, actions)
+                draw_indicated_item_node(ui, archive, tree_state, child, actions);
             });
     }
 }
@@ -845,6 +857,10 @@ fn draw_indicated_item_leaf(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preview workspace rendering needs selection state, cache state, and preview target inputs"
+)]
 fn draw_preview_workspace_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
@@ -1042,6 +1058,10 @@ fn draw_indications_pane(
     draw_indication_controls(ui, selected_entries, project_config, projection, actions);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inspector rendering combines tree, preview, cache, and projection context"
+)]
 fn draw_inspector_pane(
     ui: &mut egui::Ui,
     archive: &BackupArchive,
@@ -1189,11 +1209,7 @@ fn draw_file_types_pane(
     actions: &mut Vec<HyperBackupUiAction>,
 ) {
     if !file_type_loading {
-        let button_label = if file_type_summary.is_some() || file_type_error.is_some() {
-            "load file types summary"
-        } else {
-            "load file types summary"
-        };
+        let button_label = "load file types summary";
         if ui.button(button_label).clicked() {
             actions.push(HyperBackupUiAction::StartFileTypeScan);
         }
@@ -1419,6 +1435,14 @@ fn draw_indication_management_controls(
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tree row rendering needs row metadata, view identity, and action sink state"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tree row rendering keeps interaction and status visuals together"
+)]
 fn draw_tree_row(
     ui: &mut egui::Ui,
     _archive: &BackupArchive,
@@ -1653,6 +1677,10 @@ fn tree_label(entry: &DirectoryEntry) -> String {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "preview content rendering keeps all preview states in one branchy function"
+)]
 fn draw_preview_contents(
     ui: &mut egui::Ui,
     _archive: &BackupArchive,

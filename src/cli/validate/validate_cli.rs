@@ -65,6 +65,10 @@ impl ValidateArgs {
     ///
     /// This function will return an error if the backup cannot be opened, if the
     /// virtual path cannot be resolved, or if validation traversal fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validation orchestration intentionally keeps discovery, scheduling, and reporting together"
+    )]
     pub async fn invoke(self) -> Result<()> {
         let archive = BackupArchive::open(&self.bkpi_path)?;
         let pattern = self.compile_virtual_path_pattern()?;
@@ -174,7 +178,7 @@ impl ValidateArgs {
                 }
                 continue;
             };
-            let outcome = joined.wrap_err("validation worker panicked or was cancelled")??;
+            let outcome = joined.wrap_err("validation worker panicked or was cancelled")?;
             progress.completed_items += 1;
             progress.completed_bytes = progress
                 .completed_bytes
@@ -280,8 +284,7 @@ impl ValidateArgs {
 
         if stopped_due_to_error_limit && let Some(limit_errors) = limit_errors {
             println!(
-                "Stopped scheduling new work after reaching the error limit of {} failure(s).",
-                limit_errors,
+                "Stopped scheduling new work after reaching the error limit of {limit_errors} failure(s).",
             );
         }
 
@@ -399,7 +402,7 @@ impl ValidationProgress {
         if seconds <= f64::EPSILON {
             return 0.0;
         }
-        self.completed_items as f64 / seconds
+        usize_to_f64(self.completed_items) / seconds
     }
 
     fn bytes_per_second(&self) -> f64 {
@@ -407,18 +410,28 @@ impl ValidationProgress {
         if seconds <= f64::EPSILON {
             return 0.0;
         }
-        self.completed_bytes as f64 / seconds
+        u64_to_f64(self.completed_bytes) / seconds
     }
 
     fn eta_by_items(&self) -> Option<Duration> {
         let rate = self.items_per_second();
-        (rate > f64::EPSILON).then(|| Duration::from_secs_f64(self.items_remaining() as f64 / rate))
+        (rate > f64::EPSILON)
+            .then(|| Duration::from_secs_f64(usize_to_f64(self.items_remaining()) / rate))
     }
 
     fn eta_by_bytes(&self) -> Option<Duration> {
         let rate = self.bytes_per_second();
-        (rate > f64::EPSILON).then(|| Duration::from_secs_f64(self.bytes_remaining() as f64 / rate))
+        (rate > f64::EPSILON)
+            .then(|| Duration::from_secs_f64(u64_to_f64(self.bytes_remaining()) / rate))
     }
+}
+
+fn usize_to_f64(value: usize) -> f64 {
+    value.to_string().parse::<f64>().unwrap_or(f64::MAX)
+}
+
+fn u64_to_f64(value: u64) -> f64 {
+    value.to_string().parse::<f64>().unwrap_or(f64::MAX)
 }
 
 fn log_progress_event(
@@ -506,7 +519,11 @@ struct DiscoveryEventExtra {
     item_compressed_size: Option<u64>,
 }
 
-fn validate_target(archive: BackupArchive, target: ValidationTarget) -> Result<ValidationOutcome> {
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "spawn_blocking requires owned inputs with 'static lifetimes"
+)]
+fn validate_target(archive: BackupArchive, target: ValidationTarget) -> ValidationOutcome {
     let bytes = archive.read_virtual_file_bytes(&target.path);
     match bytes {
         Ok(bytes) => {
@@ -523,23 +540,23 @@ fn validate_target(archive: BackupArchive, target: ValidationTarget) -> Result<V
             } else {
                 None
             };
-            Ok(ValidationOutcome {
+            ValidationOutcome {
                 path: target.path,
                 logical_size: target.logical_size,
                 compressed_size: target.compressed_size,
                 known_type_decode_checked,
                 validation_kind,
                 error_message,
-            })
+            }
         }
-        Err(error) => Ok(ValidationOutcome {
+        Err(error) => ValidationOutcome {
             path: target.path,
             logical_size: target.logical_size,
             compressed_size: target.compressed_size,
             known_type_decode_checked: false,
             validation_kind: "extract",
             error_message: Some(error.to_string()),
-        }),
+        },
     }
 }
 
@@ -728,15 +745,16 @@ fn contains_glob_meta(text: &str) -> bool {
 }
 
 fn format_optional_duration(duration: Option<Duration>) -> String {
-    duration
-        .map(|duration| format_duration(duration).to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+    duration.map_or_else(
+        || "unknown".to_string(),
+        |duration| format_duration(duration).to_string(),
+    )
 }
 
 fn format_bytes_per_second(bytes_per_second: f64) -> String {
     let rounded = bytes_per_second.max(0.0).round();
     let bounded = if rounded.is_finite() {
-        rounded.min(u64::MAX as f64) as u64
+        rounded.to_string().parse::<u64>().unwrap_or(u64::MAX)
     } else {
         u64::MAX
     };

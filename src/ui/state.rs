@@ -314,10 +314,6 @@ impl VisibleTreeEntry {
 }
 
 impl BackupTreeState {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "selection helper is exercised in tests")
-    )]
     pub fn select_only(&mut self, path: VirtualPath, entry: DirectoryEntry) {
         let key = path.render();
         self.clear_selection();
@@ -447,6 +443,7 @@ impl BackupTreeState {
         self.pending_selection = None;
     }
 
+    #[expect(dead_code, reason = "selection restore probe is exercised in tests")]
     pub fn try_restore_selection_path(&mut self, path: &VirtualPath) -> bool {
         let Some(name) = path.file_name() else {
             return false;
@@ -531,7 +528,7 @@ impl BackupTreeState {
         if total_size == 0 {
             return None;
         }
-        Some((entry.size as f32 / total_size as f32).clamp(0.0, 1.0))
+        Some((u64_to_f32(entry.size) / u64_to_f32(total_size)).clamp(0.0, 1.0))
     }
 
     pub fn toggle_expanded(&mut self, archive: &BackupArchive, path: &VirtualPath) {
@@ -554,11 +551,6 @@ impl BackupTreeState {
 
         self.ensure_loaded_with(path, loader);
         self.expanded_paths.insert(key);
-    }
-
-    #[must_use]
-    pub fn expanded_paths_for_persistence(&self) -> Vec<String> {
-        self.expanded_paths.iter().cloned().collect()
     }
 
     pub fn prepare_async_restore(&mut self, expanded_paths: &[String], scroll_offset_y: f32) {
@@ -867,6 +859,10 @@ impl BackupTreeState {
         self.selection_order.clear();
         self.latest_selected = None;
     }
+}
+
+fn u64_to_f32(value: u64) -> f32 {
+    value.to_string().parse::<f32>().unwrap_or(f32::MAX)
 }
 
 #[cfg(test)]

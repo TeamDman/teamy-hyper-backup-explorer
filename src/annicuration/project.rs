@@ -5,8 +5,7 @@ use eyre::Context;
 use eyre::Result;
 use eyre::bail;
 use eyre::ensure;
-use serde::Deserialize;
-use serde::Serialize;
+use facet::Facet;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
@@ -33,7 +32,7 @@ const DEFAULT_MAX_RECENT_PROJECTS: usize = 20;
 pub const BACKUP_TREE_VIEW_ID: &str = "tree";
 pub const INDICATED_ITEMS_VIEW_ID: &str = "indicated";
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct AnnicurationProjectConfig {
     pub schema_version: u32,
     pub name: String,
@@ -44,17 +43,17 @@ pub struct AnnicurationProjectConfig {
     pub decompress_indications: Vec<String>,
     pub preview_cache_limit_bytes: usize,
     pub decompression_concurrency_limit: usize,
-    #[serde(default)]
+    #[facet(default)]
     pub ui_state: AnnicurationProjectUiState,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Facet, Debug, Clone, PartialEq, Eq, Default)]
 pub struct AnnicurationProjectUiState {
     pub backup_tree_scroll_offset_px: u32,
     pub panel_layout: Option<AnnicurationPanelLayoutNode>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct AnnicurationPanelLayoutNode {
     pub variant: String,
     pub pane: Option<String>,
@@ -62,15 +61,121 @@ pub struct AnnicurationPanelLayoutNode {
     pub children: Option<Vec<AnnicurationPanelLayoutNode>>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Facet, Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecentProjectsFile {
     pub recent_projects: Vec<RecentProjectEntry>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct RecentProjectEntry {
     pub path: PathBuf,
     pub last_opened_at: String,
+}
+
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+struct PersistedAnnicurationProjectConfig {
+    schema_version: u32,
+    name: String,
+    created_at: String,
+    last_active_backup: Option<String>,
+    recent_backups: Vec<String>,
+    indication_presets: Vec<String>,
+    decompress_indications: Vec<String>,
+    preview_cache_limit_bytes: usize,
+    decompression_concurrency_limit: usize,
+    #[facet(default)]
+    ui_state: AnnicurationProjectUiState,
+}
+
+#[derive(Facet, Debug, Clone, PartialEq, Eq, Default)]
+struct PersistedRecentProjectsFile {
+    recent_projects: Vec<PersistedRecentProjectEntry>,
+}
+
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+struct PersistedRecentProjectEntry {
+    path: String,
+    last_opened_at: String,
+}
+
+#[repr(u8)]
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+#[facet(tag = "kind", rename_all = "snake_case")]
+enum PersistedProjectEvent {
+    ProjectCreated {
+        occurred_at: String,
+        schema_version: u32,
+        project_name: String,
+    },
+    BackupOpened {
+        occurred_at: String,
+        source_bkpi_path: String,
+    },
+    IndicationPresetAdded {
+        occurred_at: String,
+        indication: String,
+    },
+    IndicationPresetRemoved {
+        occurred_at: String,
+        indication: String,
+    },
+    IndicationPresetRenamed {
+        occurred_at: String,
+        old_indication: String,
+        new_indication: String,
+    },
+    DecompressIndicationAdded {
+        occurred_at: String,
+        indication: String,
+    },
+    DecompressIndicationRemoved {
+        occurred_at: String,
+        indication: String,
+    },
+    IndicationChanged {
+        occurred_at: String,
+        virtual_path: String,
+        indication: String,
+        polarity: IndicationPolarity,
+        source_bkpi_path: String,
+    },
+    IndicationCleared {
+        occurred_at: String,
+        virtual_path: String,
+        indication: String,
+        source_bkpi_path: String,
+    },
+    EnsureDecompressed {
+        occurred_at: String,
+        virtual_path: String,
+        indication: String,
+        source_bkpi_path: String,
+        output_path: String,
+        bytes_copied: u64,
+    },
+    EnsureDecompressedFailed {
+        occurred_at: String,
+        virtual_path: String,
+        indication: String,
+        source_bkpi_path: String,
+        output_path: String,
+        error: String,
+    },
+    TreeViewExpanded {
+        occurred_at: String,
+        view_id: String,
+        virtual_path: String,
+    },
+    TreeViewCollapsed {
+        occurred_at: String,
+        view_id: String,
+        virtual_path: String,
+    },
+    TreeSelectionChanged {
+        occurred_at: String,
+        view_id: String,
+        selected_virtual_paths: Vec<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -81,8 +186,9 @@ pub struct AnnicurationProject {
     projection: EventProjection,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[repr(u8)]
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+#[facet(tag = "kind", rename_all = "snake_case")]
 pub enum ProjectEvent {
     ProjectCreated {
         occurred_at: String,
@@ -160,8 +266,9 @@ pub enum ProjectEvent {
     },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+#[derive(Facet, Debug, Clone, Copy, PartialEq, Eq)]
+#[facet(rename_all = "snake_case")]
 pub enum IndicationPolarity {
     Applied,
     Negated,
@@ -374,6 +481,9 @@ impl AnnicurationProject {
         Ok(canonical)
     }
 
+    /// # Errors
+    ///
+    /// This function will return an error if project config persistence fails.
     pub fn set_backup_tree_scroll_offset_px(&mut self, scroll_offset_px: u32) -> Result<bool> {
         if self.config.ui_state.backup_tree_scroll_offset_px == scroll_offset_px {
             return Ok(false);
@@ -384,6 +494,9 @@ impl AnnicurationProject {
         Ok(true)
     }
 
+    /// # Errors
+    ///
+    /// This function will return an error if `view_id` is invalid or event persistence fails.
     pub fn record_tree_view_expanded(
         &mut self,
         view_id: &str,
@@ -410,6 +523,9 @@ impl AnnicurationProject {
         Ok(true)
     }
 
+    /// # Errors
+    ///
+    /// This function will return an error if `view_id` is invalid or event persistence fails.
     pub fn record_tree_view_collapsed(
         &mut self,
         view_id: &str,
@@ -436,6 +552,9 @@ impl AnnicurationProject {
         Ok(true)
     }
 
+    /// # Errors
+    ///
+    /// This function will return an error if `view_id` is invalid or event persistence fails.
     pub fn record_tree_selection(
         &mut self,
         view_id: &str,
@@ -466,6 +585,9 @@ impl AnnicurationProject {
         Ok(true)
     }
 
+    /// # Errors
+    ///
+    /// This function will return an error if project config persistence fails.
     pub fn set_panel_layout(
         &mut self,
         panel_layout: Option<AnnicurationPanelLayoutNode>,
@@ -900,7 +1022,8 @@ impl EventLog {
     }
 
     fn write_one(&mut self, event: &ProjectEvent) -> Result<()> {
-        serde_json::to_writer(&mut self.writer, event)
+        let persisted = PersistedProjectEvent::from(event);
+        facet_json::to_writer_std(&mut self.writer, &persisted)
             .wrap_err_with(|| format!("Failed to serialize event for {}", self.path.display()))?;
         self.writer
             .write_all(b"\n")
@@ -935,7 +1058,9 @@ pub fn read_recent_projects(app_home: &AppHome) -> Result<RecentProjectsFile> {
     }
     let text = std::fs::read_to_string(&path)
         .wrap_err_with(|| format!("Failed to read {}", path.display()))?;
-    serde_json::from_str(&text).wrap_err_with(|| format!("Failed to parse {}", path.display()))
+    let persisted: PersistedRecentProjectsFile = facet_json::from_str(&text)
+        .wrap_err_with(|| format!("Failed to parse {}", path.display()))?;
+    Ok(RecentProjectsFile::from(persisted))
 }
 
 /// # Errors
@@ -959,7 +1084,7 @@ pub fn record_recent_project(app_home: &AppHome, project_path: &Path) -> Result<
         .recent_projects
         .truncate(DEFAULT_MAX_RECENT_PROJECTS);
     let path = app_home.file_path(RECENT_PROJECTS_FILE);
-    let text = serde_json::to_string_pretty(&recents)?;
+    let text = facet_json::to_string_pretty(&PersistedRecentProjectsFile::from(&recents))?;
     std::fs::write(&path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
 }
 
@@ -1148,15 +1273,16 @@ fn ensure_directory_is_empty_or_projectless(home: &Path) -> Result<()> {
 fn write_project_config(path: &Path, config: &AnnicurationProjectConfig) -> Result<()> {
     validate_indication_list(&config.indication_presets)?;
     validate_indication_list(&config.decompress_indications)?;
-    let text = serde_json::to_string_pretty(config)?;
+    let text = facet_json::to_string_pretty(&PersistedAnnicurationProjectConfig::from(config))?;
     std::fs::write(path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
 }
 
 fn read_project_config(path: &Path) -> Result<AnnicurationProjectConfig> {
     let text = std::fs::read_to_string(path)
         .wrap_err_with(|| format!("Failed to read project config {}", path.display()))?;
-    serde_json::from_str(&text)
-        .wrap_err_with(|| format!("Failed to parse project config {}", path.display()))
+    let persisted: PersistedAnnicurationProjectConfig = facet_json::from_str(&text)
+        .wrap_err_with(|| format!("Failed to parse project config {}", path.display()))?;
+    Ok(AnnicurationProjectConfig::from(persisted))
 }
 
 fn replay_config_events(config: &mut AnnicurationProjectConfig, events: &[ProjectEvent]) {
@@ -1180,11 +1306,11 @@ fn replay_config_events(config: &mut AnnicurationProjectConfig, events: &[Projec
                 if let Some(existing) = config.indication_presets.iter_mut().find(|existing| {
                     normalize_indication(existing) == normalize_indication(old_indication)
                 }) {
-                    *existing = new_indication.clone();
+                    existing.clone_from(new_indication);
                 }
                 for configured in &mut config.decompress_indications {
                     if normalize_indication(configured) == normalize_indication(old_indication) {
-                        *configured = new_indication.clone();
+                        configured.clone_from(new_indication);
                     }
                 }
             }
@@ -1245,11 +1371,390 @@ fn read_events(path: &Path) -> Result<Vec<ProjectEvent>> {
         if line.trim().is_empty() {
             continue;
         }
-        let event = serde_json::from_str(&line)
+        let event: PersistedProjectEvent = facet_json::from_str(&line)
             .wrap_err_with(|| format!("Malformed event at {}:{}", path.display(), index + 1))?;
-        events.push(event);
+        events.push(ProjectEvent::from(event));
     }
     Ok(events)
+}
+
+impl From<&AnnicurationProjectConfig> for PersistedAnnicurationProjectConfig {
+    fn from(config: &AnnicurationProjectConfig) -> Self {
+        Self {
+            schema_version: config.schema_version,
+            name: config.name.clone(),
+            created_at: config.created_at.clone(),
+            last_active_backup: config.last_active_backup.as_deref().map(path_to_string),
+            recent_backups: config
+                .recent_backups
+                .iter()
+                .map(PathBuf::as_path)
+                .map(path_to_string)
+                .collect(),
+            indication_presets: config.indication_presets.clone(),
+            decompress_indications: config.decompress_indications.clone(),
+            preview_cache_limit_bytes: config.preview_cache_limit_bytes,
+            decompression_concurrency_limit: config.decompression_concurrency_limit,
+            ui_state: config.ui_state.clone(),
+        }
+    }
+}
+
+impl From<PersistedAnnicurationProjectConfig> for AnnicurationProjectConfig {
+    fn from(config: PersistedAnnicurationProjectConfig) -> Self {
+        Self {
+            schema_version: config.schema_version,
+            name: config.name,
+            created_at: config.created_at,
+            last_active_backup: config.last_active_backup.map(PathBuf::from),
+            recent_backups: config
+                .recent_backups
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            indication_presets: config.indication_presets,
+            decompress_indications: config.decompress_indications,
+            preview_cache_limit_bytes: config.preview_cache_limit_bytes,
+            decompression_concurrency_limit: config.decompression_concurrency_limit,
+            ui_state: config.ui_state,
+        }
+    }
+}
+
+impl From<&RecentProjectsFile> for PersistedRecentProjectsFile {
+    fn from(recents: &RecentProjectsFile) -> Self {
+        Self {
+            recent_projects: recents
+                .recent_projects
+                .iter()
+                .map(PersistedRecentProjectEntry::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<PersistedRecentProjectsFile> for RecentProjectsFile {
+    fn from(recents: PersistedRecentProjectsFile) -> Self {
+        Self {
+            recent_projects: recents
+                .recent_projects
+                .into_iter()
+                .map(RecentProjectEntry::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<&RecentProjectEntry> for PersistedRecentProjectEntry {
+    fn from(entry: &RecentProjectEntry) -> Self {
+        Self {
+            path: path_to_string(&entry.path),
+            last_opened_at: entry.last_opened_at.clone(),
+        }
+    }
+}
+
+impl From<PersistedRecentProjectEntry> for RecentProjectEntry {
+    fn from(entry: PersistedRecentProjectEntry) -> Self {
+        Self {
+            path: PathBuf::from(entry.path),
+            last_opened_at: entry.last_opened_at,
+        }
+    }
+}
+
+impl From<&ProjectEvent> for PersistedProjectEvent {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the persisted event mapping is an exhaustive variant-by-variant conversion"
+    )]
+    fn from(event: &ProjectEvent) -> Self {
+        match event {
+            ProjectEvent::ProjectCreated {
+                occurred_at,
+                schema_version,
+                project_name,
+            } => Self::ProjectCreated {
+                occurred_at: occurred_at.clone(),
+                schema_version: *schema_version,
+                project_name: project_name.clone(),
+            },
+            ProjectEvent::BackupOpened {
+                occurred_at,
+                source_bkpi_path,
+            } => Self::BackupOpened {
+                occurred_at: occurred_at.clone(),
+                source_bkpi_path: path_to_string(source_bkpi_path),
+            },
+            ProjectEvent::IndicationPresetAdded {
+                occurred_at,
+                indication,
+            } => Self::IndicationPresetAdded {
+                occurred_at: occurred_at.clone(),
+                indication: indication.clone(),
+            },
+            ProjectEvent::IndicationPresetRemoved {
+                occurred_at,
+                indication,
+            } => Self::IndicationPresetRemoved {
+                occurred_at: occurred_at.clone(),
+                indication: indication.clone(),
+            },
+            ProjectEvent::IndicationPresetRenamed {
+                occurred_at,
+                old_indication,
+                new_indication,
+            } => Self::IndicationPresetRenamed {
+                occurred_at: occurred_at.clone(),
+                old_indication: old_indication.clone(),
+                new_indication: new_indication.clone(),
+            },
+            ProjectEvent::DecompressIndicationAdded {
+                occurred_at,
+                indication,
+            } => Self::DecompressIndicationAdded {
+                occurred_at: occurred_at.clone(),
+                indication: indication.clone(),
+            },
+            ProjectEvent::DecompressIndicationRemoved {
+                occurred_at,
+                indication,
+            } => Self::DecompressIndicationRemoved {
+                occurred_at: occurred_at.clone(),
+                indication: indication.clone(),
+            },
+            ProjectEvent::IndicationChanged {
+                occurred_at,
+                virtual_path,
+                indication,
+                polarity,
+                source_bkpi_path,
+            } => Self::IndicationChanged {
+                occurred_at: occurred_at.clone(),
+                virtual_path: virtual_path.clone(),
+                indication: indication.clone(),
+                polarity: *polarity,
+                source_bkpi_path: path_to_string(source_bkpi_path),
+            },
+            ProjectEvent::IndicationCleared {
+                occurred_at,
+                virtual_path,
+                indication,
+                source_bkpi_path,
+            } => Self::IndicationCleared {
+                occurred_at: occurred_at.clone(),
+                virtual_path: virtual_path.clone(),
+                indication: indication.clone(),
+                source_bkpi_path: path_to_string(source_bkpi_path),
+            },
+            ProjectEvent::EnsureDecompressed {
+                occurred_at,
+                virtual_path,
+                indication,
+                source_bkpi_path,
+                output_path,
+                bytes_copied,
+            } => Self::EnsureDecompressed {
+                occurred_at: occurred_at.clone(),
+                virtual_path: virtual_path.clone(),
+                indication: indication.clone(),
+                source_bkpi_path: path_to_string(source_bkpi_path),
+                output_path: path_to_string(output_path),
+                bytes_copied: *bytes_copied,
+            },
+            ProjectEvent::EnsureDecompressedFailed {
+                occurred_at,
+                virtual_path,
+                indication,
+                source_bkpi_path,
+                output_path,
+                error,
+            } => Self::EnsureDecompressedFailed {
+                occurred_at: occurred_at.clone(),
+                virtual_path: virtual_path.clone(),
+                indication: indication.clone(),
+                source_bkpi_path: path_to_string(source_bkpi_path),
+                output_path: path_to_string(output_path),
+                error: error.clone(),
+            },
+            ProjectEvent::TreeViewExpanded {
+                occurred_at,
+                view_id,
+                virtual_path,
+            } => Self::TreeViewExpanded {
+                occurred_at: occurred_at.clone(),
+                view_id: view_id.clone(),
+                virtual_path: virtual_path.clone(),
+            },
+            ProjectEvent::TreeViewCollapsed {
+                occurred_at,
+                view_id,
+                virtual_path,
+            } => Self::TreeViewCollapsed {
+                occurred_at: occurred_at.clone(),
+                view_id: view_id.clone(),
+                virtual_path: virtual_path.clone(),
+            },
+            ProjectEvent::TreeSelectionChanged {
+                occurred_at,
+                view_id,
+                selected_virtual_paths,
+            } => Self::TreeSelectionChanged {
+                occurred_at: occurred_at.clone(),
+                view_id: view_id.clone(),
+                selected_virtual_paths: selected_virtual_paths.clone(),
+            },
+        }
+    }
+}
+
+impl From<PersistedProjectEvent> for ProjectEvent {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the runtime event mapping is an exhaustive variant-by-variant conversion"
+    )]
+    fn from(event: PersistedProjectEvent) -> Self {
+        match event {
+            PersistedProjectEvent::ProjectCreated {
+                occurred_at,
+                schema_version,
+                project_name,
+            } => Self::ProjectCreated {
+                occurred_at,
+                schema_version,
+                project_name,
+            },
+            PersistedProjectEvent::BackupOpened {
+                occurred_at,
+                source_bkpi_path,
+            } => Self::BackupOpened {
+                occurred_at,
+                source_bkpi_path: PathBuf::from(source_bkpi_path),
+            },
+            PersistedProjectEvent::IndicationPresetAdded {
+                occurred_at,
+                indication,
+            } => Self::IndicationPresetAdded {
+                occurred_at,
+                indication,
+            },
+            PersistedProjectEvent::IndicationPresetRemoved {
+                occurred_at,
+                indication,
+            } => Self::IndicationPresetRemoved {
+                occurred_at,
+                indication,
+            },
+            PersistedProjectEvent::IndicationPresetRenamed {
+                occurred_at,
+                old_indication,
+                new_indication,
+            } => Self::IndicationPresetRenamed {
+                occurred_at,
+                old_indication,
+                new_indication,
+            },
+            PersistedProjectEvent::DecompressIndicationAdded {
+                occurred_at,
+                indication,
+            } => Self::DecompressIndicationAdded {
+                occurred_at,
+                indication,
+            },
+            PersistedProjectEvent::DecompressIndicationRemoved {
+                occurred_at,
+                indication,
+            } => Self::DecompressIndicationRemoved {
+                occurred_at,
+                indication,
+            },
+            PersistedProjectEvent::IndicationChanged {
+                occurred_at,
+                virtual_path,
+                indication,
+                polarity,
+                source_bkpi_path,
+            } => Self::IndicationChanged {
+                occurred_at,
+                virtual_path,
+                indication,
+                polarity,
+                source_bkpi_path: PathBuf::from(source_bkpi_path),
+            },
+            PersistedProjectEvent::IndicationCleared {
+                occurred_at,
+                virtual_path,
+                indication,
+                source_bkpi_path,
+            } => Self::IndicationCleared {
+                occurred_at,
+                virtual_path,
+                indication,
+                source_bkpi_path: PathBuf::from(source_bkpi_path),
+            },
+            PersistedProjectEvent::EnsureDecompressed {
+                occurred_at,
+                virtual_path,
+                indication,
+                source_bkpi_path,
+                output_path,
+                bytes_copied,
+            } => Self::EnsureDecompressed {
+                occurred_at,
+                virtual_path,
+                indication,
+                source_bkpi_path: PathBuf::from(source_bkpi_path),
+                output_path: PathBuf::from(output_path),
+                bytes_copied,
+            },
+            PersistedProjectEvent::EnsureDecompressedFailed {
+                occurred_at,
+                virtual_path,
+                indication,
+                source_bkpi_path,
+                output_path,
+                error,
+            } => Self::EnsureDecompressedFailed {
+                occurred_at,
+                virtual_path,
+                indication,
+                source_bkpi_path: PathBuf::from(source_bkpi_path),
+                output_path: PathBuf::from(output_path),
+                error,
+            },
+            PersistedProjectEvent::TreeViewExpanded {
+                occurred_at,
+                view_id,
+                virtual_path,
+            } => Self::TreeViewExpanded {
+                occurred_at,
+                view_id,
+                virtual_path,
+            },
+            PersistedProjectEvent::TreeViewCollapsed {
+                occurred_at,
+                view_id,
+                virtual_path,
+            } => Self::TreeViewCollapsed {
+                occurred_at,
+                view_id,
+                virtual_path,
+            },
+            PersistedProjectEvent::TreeSelectionChanged {
+                occurred_at,
+                view_id,
+                selected_virtual_paths,
+            } => Self::TreeSelectionChanged {
+                occurred_at,
+                view_id,
+                selected_virtual_paths,
+            },
+        }
+    }
+}
+
+fn path_to_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 fn virtual_path_components(path: &VirtualPath) -> Vec<String> {

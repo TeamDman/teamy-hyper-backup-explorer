@@ -3867,8 +3867,6 @@ dependencies = [
  "open",
  "rfd",
  "rusqlite",
- "serde",
- "serde_json",
  "snap",
  "teamy-figue",
  "teamy-windows",

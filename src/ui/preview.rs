@@ -188,7 +188,10 @@ impl PreviewCache {
 
     // ui[impl preview.supports-image-files]
     // ui[impl preview.cache.bounds-memory-use]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "preview cache helper is exercised by tests")
+    )]
     pub fn load_preview_for_entry(
         &mut self,
         ctx: &egui::Context,
@@ -285,7 +288,6 @@ impl PreviewCache {
     }
 
     // ui[impl preview.cache.reuses-loaded-file-bytes]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_or_load_file_bytes(
         &mut self,
         archive: &BackupArchive,
@@ -353,7 +355,13 @@ impl PreviewCache {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "non-cancellable preview helper is exercised by tests"
+    )
+)]
 pub fn load_preview_result(
     archive: &BackupArchive,
     path: &VirtualPath,
@@ -424,6 +432,7 @@ pub fn load_preview_result_cancellable(
     }
 }
 
+#[must_use]
 pub fn is_previewable_image_name(name: &str) -> bool {
     name.rsplit_once('.')
         .map(|(_, extension)| extension)
@@ -435,6 +444,9 @@ pub fn is_previewable_image_name(name: &str) -> bool {
         })
 }
 
+/// # Errors
+///
+/// This function will return an error if the supplied bytes cannot be decoded as a supported preview image.
 pub fn validate_previewable_file_bytes(file_name: &str, bytes: &[u8]) -> eyre::Result<()> {
     decode_dynamic_image(file_name, bytes).map(|_| ())
 }
@@ -506,13 +518,13 @@ fn apply_cr2_orientation(
 fn decode_jpeg_with_zune(bytes: &[u8]) -> eyre::Result<DynamicImage> {
     let options = DecoderOptions::new_cmd().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
-    let decoded = decoder
+    let rgba_pixels = decoder
         .decode()
         .map_err(|error| eyre::eyre!(error.to_string()))?;
     let info = decoder
         .info()
         .ok_or_else(|| eyre::eyre!("JPEG fallback decoder returned no image info"))?;
-    let image = RgbaImage::from_raw(info.width as u32, info.height as u32, decoded)
+    let image = RgbaImage::from_raw(u32::from(info.width), u32::from(info.height), rgba_pixels)
         .ok_or_else(|| eyre::eyre!("JPEG fallback decoder returned a malformed RGBA buffer"))?;
     Ok(DynamicImage::ImageRgba8(image))
 }

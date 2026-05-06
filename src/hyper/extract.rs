@@ -27,10 +27,13 @@ use lz4_flex::block::decompress_with_dict;
 use md5::Digest;
 use md5::Md5;
 use std::ffi::OsStr;
+use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+
+const MAX_LZ4_DICT_BYTES: usize = 64 * 1024;
 
 /// # Errors
 ///
@@ -690,9 +693,8 @@ impl<W: Write> CopyState<'_, W> {
         }
 
         self.lz4_dict.extend_from_slice(bytes);
-        const MAX_DICT_BYTES: usize = 64 * 1024;
-        if self.lz4_dict.len() > MAX_DICT_BYTES {
-            let keep_from = self.lz4_dict.len() - MAX_DICT_BYTES;
+        if self.lz4_dict.len() > MAX_LZ4_DICT_BYTES {
+            let keep_from = self.lz4_dict.len() - MAX_LZ4_DICT_BYTES;
             self.lz4_dict.drain(..keep_from);
         }
     }
@@ -774,7 +776,10 @@ fn transform_chunk_bytes<W: Write>(
         )
     })?;
 
-    if candidate_window.is_none() && !is_known_image_path(copy_state.source) {
+    if candidate_window.is_none()
+        && resolved.flags == 0x6A
+        && !looks_like_any_image_header(&transformed)
+    {
         bail!(
             "Unsupported transformed chunk in {}: chunk_size={} original_size={} {}; missing candidate metadata for non-image transformed chunk",
             copy_state.source.render(),
@@ -1098,11 +1103,10 @@ fn format_candidate_transform_context(candidate_window: Option<&CandidateChunkWi
         return String::new();
     };
 
-    let seed_hex = hint
-        .aux_md5_seed
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let mut seed_hex = String::with_capacity(hint.aux_md5_seed.len() * 2);
+    for byte in &hint.aux_md5_seed {
+        let _ = write!(seed_hex, "{byte:02x}");
+    }
     format!(
         " candidate_logical_size={} candidate_prepared_size={} candidate_crc32=0x{:08x} candidate_aux_md5_seed={seed_hex}",
         hint.logical_size, hint.prepared_size, hint.crc32,
@@ -1132,7 +1136,9 @@ fn chunk_requires_transform(resolved: &ResolvedChunkRef) -> bool {
         return compression_type != 0;
     }
 
-    !(resolved.flags == 0 && resolved.index_entry.chunk_size == resolved.index_entry.original_size)
+    matches!(resolved.flags, 0x01 | 0x1D | 0x2A | 0x6A | 0xC7)
+        || (resolved.flags == 0
+            && resolved.index_entry.chunk_size != resolved.index_entry.original_size)
 }
 
 fn try_lz4_transform(
@@ -1222,8 +1228,19 @@ fn looks_like_image_header(path: &VirtualPath, bytes: &[u8]) -> bool {
         "bmp" => bytes.starts_with(b"BM"),
         "tif" | "tiff" => bytes.starts_with(b"II*") || bytes.starts_with(b"MM\0*"),
         "webp" => bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP",
-        _ => false,
+        _ => looks_like_any_image_header(bytes),
     }
+}
+
+fn looks_like_any_image_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"BM")
+        || bytes.starts_with(b"II*")
+        || bytes.starts_with(b"MM\0*")
+        || (bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
 }
 
 fn copy_continuation_blocks<W: Write>(

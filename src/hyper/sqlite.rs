@@ -165,6 +165,10 @@ pub fn load_candidate_chunk_manifest(
     path: &Path,
     name_id: &[u8],
 ) -> Result<Option<CandidateChunkManifest>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .wrap_err_with(|| format!("Failed to open {} read-only", path.display()))?;
 
@@ -322,7 +326,7 @@ fn parse_candidate_chunk_manifest(
     source: CandidateChunkManifestSource,
     bytes: &[u8],
 ) -> Result<CandidateChunkManifest> {
-    if bytes.len() % 40 != 0 {
+    if !bytes.len().is_multiple_of(40) {
         eyre::bail!(
             "Candidate chunk manifest {cand_id} has {} bytes, which is not divisible by 40",
             bytes.len()

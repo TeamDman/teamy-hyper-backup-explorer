@@ -38,6 +38,7 @@ use crate::ui::state::VisibleTreeEntry;
 use eframe::egui;
 use eyre::eyre;
 use rfd::FileDialog;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -253,7 +254,7 @@ impl HyperBackupUiApp {
                     self.project_open.receiver = None;
                     self.project_open.progress = None;
                     self.project_open.requested_path = None;
-                    match result {
+                    match *result {
                         Ok(opened) => self.apply_opened_project(opened),
                         Err(error) => {
                             self.status_message = Some(error);
@@ -459,14 +460,14 @@ impl ProjectOpenProgress {
 
     #[must_use]
     fn fraction(self) -> f32 {
-        self.step as f32 / self.total_steps as f32
+        u32_to_f32(self.step) / u32_to_f32(self.total_steps)
     }
 }
 
 #[derive(Debug)]
 enum ProjectOpenUpdate {
     Progress(ProjectOpenProgress),
-    Completed(Result<OpenedProjectState, String>),
+    Completed(Box<Result<OpenedProjectState, String>>),
 }
 
 #[derive(Debug)]
@@ -705,6 +706,10 @@ impl HyperBackupUiApp {
             })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the UI action dispatcher centralizes stateful side effects for each action"
+    )]
     fn apply_ui_actions(&mut self, ctx: &egui::Context, actions: Vec<HyperBackupUiAction>) {
         for action in actions {
             match action {
@@ -1174,7 +1179,7 @@ impl HyperBackupUiApp {
             .filter(|(_, handle)| handle.state == PreviewJobState::Pending)
             .map(|(path, handle)| (path.clone(), handle.request.priority))
             .collect::<Vec<_>>();
-        pending_paths.sort_by(|left, right| right.1.cmp(&left.1));
+        pending_paths.sort_by_key(|entry| Reverse(entry.1));
 
         let capacity = MAX_RUNNING_PREVIEW_JOBS.saturating_sub(running);
         let () = {
@@ -1285,7 +1290,7 @@ impl HyperBackupUiApp {
             Vec::new()
         };
         let restore_paths = persisted_tree_restore_paths(&expanded_paths, &selected_paths);
-        let scroll_offset_y = project.config().ui_state.backup_tree_scroll_offset_px as f32;
+        let scroll_offset_y = u32_to_f32(project.config().ui_state.backup_tree_scroll_offset_px);
         self.state
             .backup_tree_mut()
             .prepare_async_restore(&restore_paths, scroll_offset_y);
@@ -1344,15 +1349,11 @@ impl HyperBackupUiApp {
                         .mark_directory_restore_failed(&path);
                     let _ = self.try_restore_pending_tree_selection();
                 }
-                Ok(PersistedTreeRestoreUpdate::Finished) => {
+                Ok(PersistedTreeRestoreUpdate::Finished) | Err(TryRecvError::Disconnected) => {
                     finished = true;
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    finished = true;
-                    break;
-                }
             }
         }
 
@@ -1601,7 +1602,7 @@ impl HyperBackupUiApp {
             .projection()
             .tree_view_state(BACKUP_TREE_VIEW_ID)
             .map_or(0, |state| state.expanded_paths().len());
-        let scroll_offset_y = project.config().ui_state.backup_tree_scroll_offset_px as f32;
+        let scroll_offset_y = u32_to_f32(project.config().ui_state.backup_tree_scroll_offset_px);
         let _span = info_span!(
             "restore_backup_tree_view_state_inner",
             expanded_path_count,
@@ -1672,7 +1673,7 @@ impl HyperBackupUiApp {
             return;
         }
 
-        let scroll_offset_px = self.state.backup_tree().scroll_offset_y().round().max(0.0) as u32;
+        let scroll_offset_px = f32_to_u32(self.state.backup_tree().scroll_offset_y());
         if let Err(error) = project.set_backup_tree_scroll_offset_px(scroll_offset_px) {
             self.status_message = Some(format!("Failed to persist tree view state: {error}"));
         }
@@ -1685,7 +1686,7 @@ impl HyperBackupUiApp {
 
         if self.persisted_tree_restore.selected_paths.is_empty() {
             return false;
-        };
+        }
         let restored = self
             .state
             .backup_tree_mut()
@@ -1884,6 +1885,10 @@ impl TreeViewId {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "background worker entry points take owned values for thread lifetimes"
+)]
 fn scan_file_types_progressively(
     archive: BackupArchive,
     sender: mpsc::Sender<FileTypeScanUpdate>,
@@ -1933,7 +1938,7 @@ fn scan_file_types_progressively(
         }
 
         directories_scanned += 1;
-        if directories_scanned == 1 || directories_scanned % 32 == 0 {
+        if directories_scanned == 1 || directories_scanned.is_multiple_of(32) {
             let _ = sender.send(FileTypeScanUpdate::Progress(build_file_type_summary(
                 total_files,
                 &counts,
@@ -1965,6 +1970,10 @@ fn build_file_type_summary(total_files: u64, counts: &BTreeMap<String, u64>) -> 
     FileTypeSummary { total_files, rows }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "background worker entry points take owned values for thread lifetimes"
+)]
 fn discover_backup_tree_flatten(
     archive: BackupArchive,
     sender: mpsc::Sender<BackupTreeDiscoveryUpdate>,
@@ -2014,6 +2023,10 @@ fn discover_backup_tree_flatten(
     let _ = sender.send(BackupTreeDiscoveryUpdate::Finished);
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "background worker entry points take owned values for thread lifetimes"
+)]
 fn restore_expanded_tree_paths_in_background(
     archive: BackupArchive,
     expanded_paths: Vec<String>,
@@ -2070,7 +2083,9 @@ fn restore_expanded_tree_paths_in_background(
             };
             let next_key = next.render();
 
-            if !loaded_directories.contains_key(&next_key) {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                loaded_directories.entry(next_key)
+            {
                 if sender
                     .send(PersistedTreeRestoreUpdate::DirectoryLoading { path: next.clone() })
                     .is_err()
@@ -2086,7 +2101,7 @@ fn restore_expanded_tree_paths_in_background(
 
                 match load_result {
                     Ok(entries) => {
-                        loaded_directories.insert(next_key, entries.clone());
+                        entry.insert(entries.clone());
                         if sender
                             .send(PersistedTreeRestoreUpdate::DirectoryLoaded {
                                 path: next.clone(),
@@ -2272,6 +2287,10 @@ fn draw_project_picker(ui: &mut egui::Ui, app: &mut HyperBackupUiApp) {
         });
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "background worker entry points take owned values for thread lifetimes"
+)]
 fn open_project_in_background(requested_path: PathBuf, sender: mpsc::Sender<ProjectOpenUpdate>) {
     let _span = info_span!(
         "open_project",
@@ -2287,9 +2306,9 @@ fn open_project_in_background(requested_path: PathBuf, sender: mpsc::Sender<Proj
     {
         Ok(project) => project,
         Err(error) => {
-            let _ = sender.send(ProjectOpenUpdate::Completed(Err(format!(
+            let _ = sender.send(ProjectOpenUpdate::Completed(Box::new(Err(format!(
                 "Failed to open project: {error}"
-            ))));
+            )))));
             return;
         }
     };
@@ -2346,13 +2365,28 @@ fn open_project_in_background(requested_path: PathBuf, sender: mpsc::Sender<Proj
         recent_projects
     });
 
-    let _ = sender.send(ProjectOpenUpdate::Completed(Ok(OpenedProjectState {
-        project,
-        archive,
-        active_backup_path,
-        recent_projects,
-        status_message,
-    })));
+    let _ = sender.send(ProjectOpenUpdate::Completed(Box::new(Ok(
+        OpenedProjectState {
+            project,
+            archive,
+            active_backup_path,
+            recent_projects,
+            status_message,
+        },
+    ))));
+}
+
+fn u32_to_f32(value: u32) -> f32 {
+    value.to_string().parse::<f32>().unwrap_or(f32::MAX)
+}
+
+fn f32_to_u32(value: f32) -> u32 {
+    value
+        .round()
+        .max(0.0)
+        .to_string()
+        .parse::<u32>()
+        .unwrap_or(u32::MAX)
 }
 
 fn draw_backup_picker(ui: &mut egui::Ui, app: &mut HyperBackupUiApp) {

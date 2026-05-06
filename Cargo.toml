@@ -30,8 +30,6 @@ figue = { package = "teamy-figue", version = "2.0.1", features = ["arbitrary"] }
 md-5 = "0.10"
 open = "5"
 rusqlite = { version = "0.37.0", features = ["bundled"] }
-serde_json = "1.0"
-serde = { version = "1.0", features = ["derive"] }
 dunce = "1.0.5"
 rfd = "0.15"
 eframe = "0.33"

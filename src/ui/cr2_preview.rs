@@ -48,10 +48,10 @@ pub fn extract_cr2_embedded_preview(bytes: &[u8]) -> eyre::Result<Cr2EmbeddedPre
 
     let ifd0_offset = read_u32(bytes, 4, byte_order)? as usize;
     let ifd0 = parse_ifd(bytes, ifd0_offset, byte_order)?;
-    let orientation = ifd0
-        .entry_value_u16(TAG_ORIENTATION)
-        .map(Cr2Orientation::from_tiff_orientation)
-        .unwrap_or(Cr2Orientation::Horizontal);
+    let orientation = ifd0.entry_value_u16(TAG_ORIENTATION).map_or(
+        Cr2Orientation::Horizontal,
+        Cr2Orientation::from_tiff_orientation,
+    );
 
     let ifd1_offset = ifd0.next_ifd_offset as usize;
     eyre::ensure!(
@@ -130,8 +130,7 @@ impl ParsedIfd {
                     return None;
                 }
                 match entry.field_type {
-                    3 => Some(entry.value_or_offset as u16),
-                    4 => u16::try_from(entry.value_or_offset).ok(),
+                    3 | 4 => u16::try_from(entry.value_or_offset).ok(),
                     _ => None,
                 }
             })
