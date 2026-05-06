@@ -71,7 +71,6 @@ use winit::event_loop::EventLoop;
 use winit::window::WindowId;
 
 const HOVER_PREFETCH_DELAY_SECONDS: f64 = 0.2;
-const UI_BACKGROUND_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
 fn max_running_preview_jobs() -> usize {
     available_parallelism().map_or(4, std::num::NonZeroUsize::get)
@@ -252,11 +251,9 @@ impl UiBackgroundRuntime {
 impl Drop for UiBackgroundRuntime {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            // Do not use process::exit to dodge runtime shutdown here.
-            // We need normal process teardown so the tracing/tracy pipeline can flush
-            // outstanding capture data to tracy-capture.exe before the process exits.
-            // Give background work a short grace period, then detach anything still running.
-            runtime.shutdown_timeout(UI_BACKGROUND_RUNTIME_SHUTDOWN_TIMEOUT);
+            // Detach outstanding blocking jobs so UI shutdown does not stall.
+            // Cooperative cancellation still runs first via begin_shutdown().
+            runtime.shutdown_background();
         }
     }
 }
@@ -264,6 +261,7 @@ impl Drop for UiBackgroundRuntime {
 #[derive(Debug)]
 struct HyperBackupUiApp {
     background_runtime: UiBackgroundRuntime,
+    shutting_down: bool,
     archive: Option<BackupArchive>,
     active_backup_path: Option<PathBuf>,
     project: Option<AnnicurationProject>,
@@ -291,6 +289,7 @@ impl HyperBackupUiApp {
             .map(|archive| archive.bkpi_path().to_path_buf());
         Self {
             background_runtime,
+            shutting_down: false,
             archive: initial_archive,
             active_backup_path,
             project: None,
@@ -507,10 +506,21 @@ impl HyperBackupUiApp {
 impl eframe::App for HyperBackupUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_close_request(ctx);
+        if self.shutting_down {
+            return;
+        }
+
         self.poll_frame_background_updates(ctx);
+        if self.shutting_down {
+            return;
+        }
+
         self.process_frame_inputs(ctx);
         self.prepare_preview_candidates();
         self.build_frame_ui(ctx);
+        if self.shutting_down {
+            return;
+        }
 
         #[cfg(feature = "tracy")]
         tracing::info!(message = "finished frame", tracy.frame_mark = true);
@@ -534,10 +544,19 @@ impl eframe::App for HyperBackupUiApp {
 }
 
 impl HyperBackupUiApp {
+    fn begin_shutdown(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+
+        self.shutting_down = true;
+        self.cancel_background_workers();
+    }
+
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         if ctx.input(|input| input.viewport().close_requested()) {
             info_span!("frame_handle_close_request").in_scope(|| {
-                self.cancel_background_workers();
+                self.begin_shutdown();
             });
         }
     }
@@ -602,7 +621,7 @@ impl HyperBackupUiApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Quit").clicked() {
-                        self.cancel_background_workers();
+                        self.begin_shutdown();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
@@ -1671,6 +1690,7 @@ impl HyperBackupUiApp {
         for running_job in self.queue.running.values() {
             running_job.cancel.cancel();
         }
+        self.queue.join_set.abort_all();
         self.queue.paused = true;
     }
 
@@ -2135,26 +2155,15 @@ impl HyperBackupUiApp {
 
 fn persisted_tree_restore_paths(
     expanded_paths: &[String],
-    selected_paths: &[VirtualPath],
+    _selected_paths: &[VirtualPath],
 ) -> Vec<String> {
-    let mut restore_paths = expanded_paths
+    expanded_paths
         .iter()
         .filter(|path| path.as_str() != "/")
         .cloned()
-        .collect::<BTreeSet<_>>();
-
-    for selected_path in selected_paths {
-        let mut current = selected_path.parent();
-        while let Some(path) = current {
-            let rendered = path.render();
-            if rendered != "/" {
-                restore_paths.insert(rendered);
-            }
-            current = path.parent();
-        }
-    }
-
-    restore_paths.into_iter().collect()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 impl TreeViewId {
@@ -2171,6 +2180,35 @@ impl TreeViewId {
             INDICATED_ITEMS_VIEW_ID => Some(Self::IndicatedItems),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::persisted_tree_restore_paths;
+    use crate::hyper::VirtualPath;
+
+    #[test]
+    fn persisted_tree_restore_paths_does_not_reexpand_selection_ancestors() {
+        let selected = VirtualPath::default()
+            .resolve("/photos/trip/pic.jpg")
+            .expect("selected path should resolve");
+
+        let restore_paths = persisted_tree_restore_paths(&[], &[selected]);
+
+        assert!(restore_paths.is_empty());
+    }
+
+    #[test]
+    fn persisted_tree_restore_paths_keeps_explicitly_expanded_directories() {
+        let selected = VirtualPath::default()
+            .resolve("/photos/trip/pic.jpg")
+            .expect("selected path should resolve");
+
+        let restore_paths =
+            persisted_tree_restore_paths(&["/photos".to_string()], &[selected]);
+
+        assert_eq!(restore_paths, ["/photos"]);
     }
 }
 
@@ -2371,13 +2409,15 @@ fn restore_expanded_tree_paths_in_background(
                 break;
             };
             let next_key = next.render();
+            let is_target_path = next_key == rendered_path;
 
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 loaded_directories.entry(next_key)
             {
-                if sender
-                    .send(PersistedTreeRestoreUpdate::DirectoryLoading { path: next.clone() })
-                    .is_err()
+                if is_target_path
+                    && sender
+                        .send(PersistedTreeRestoreUpdate::DirectoryLoading { path: next.clone() })
+                        .is_err()
                 {
                     return;
                 }
@@ -2391,23 +2431,25 @@ fn restore_expanded_tree_paths_in_background(
                 match load_result {
                     Ok(entries) => {
                         entry.insert(entries.clone());
-                        if sender
-                            .send(PersistedTreeRestoreUpdate::DirectoryLoaded {
-                                path: next.clone(),
-                                entries,
-                            })
-                            .is_err()
+                        if is_target_path
+                            && sender
+                                .send(PersistedTreeRestoreUpdate::DirectoryLoaded {
+                                    path: next.clone(),
+                                    entries,
+                                })
+                                .is_err()
                         {
                             return;
                         }
                     }
                     Err(error) => {
-                        if sender
-                            .send(PersistedTreeRestoreUpdate::DirectoryFailed {
-                                path: next,
-                                error: error.to_string(),
-                            })
-                            .is_err()
+                        if is_target_path
+                            && sender
+                                .send(PersistedTreeRestoreUpdate::DirectoryFailed {
+                                    path: next.clone(),
+                                    error: error.to_string(),
+                                })
+                                .is_err()
                         {
                             return;
                         }

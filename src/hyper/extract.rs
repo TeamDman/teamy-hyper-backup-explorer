@@ -218,6 +218,7 @@ fn write_virtual_file_to_writer<W: Write>(
             target_label,
             candidate_manifest,
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -318,6 +319,7 @@ struct CopyState<'a, W: Write> {
     target_label: &'a str,
     candidate_manifest: Option<CandidateChunkManifest>,
     next_candidate_record_index: usize,
+    next_candidate_logical_offset: u64,
     alternate_stream_plan: Option<AlternateLogicalStreamPlan>,
     descriptor_recovery_plan: Option<CandidateDescriptorRecoveryPlan>,
     lz4_dict: Vec<u8>,
@@ -402,7 +404,27 @@ impl<W: Write> CopyState<'_, W> {
         let window = self.peek_candidate_window(chunk_ref)?;
 
         self.next_candidate_record_index += 1;
+        self.next_candidate_logical_offset += u64::from(window.current.logical_size);
         Some(window)
+    }
+
+    fn candidate_logical_prefix_len(&self, candidate_window: &CandidateChunkWindow) -> u64 {
+        if candidate_window.record_index + 1 == self.next_candidate_record_index {
+            return self
+                .next_candidate_logical_offset
+                .saturating_sub(u64::from(candidate_window.current.logical_size));
+        }
+
+        self.candidate_manifest
+            .as_ref()
+            .map_or(0, |manifest| {
+                manifest
+                    .records
+                    .iter()
+                    .take(candidate_window.record_index)
+                    .map(|record| u64::from(record.logical_size))
+                    .sum()
+            })
     }
 }
 
@@ -939,10 +961,12 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
         .candidate_manifest
         .as_ref()
         .expect("candidate window implies a candidate manifest");
+    let logical_offset = copy_state.candidate_logical_prefix_len(candidate_window);
     if let Some(plan) = copy_state.alternate_stream_plan.clone() {
         if let Some(bytes) = read_alternate_stream_chunk_bytes(
             copy_state.bucket_data_dir,
             manifest,
+            logical_offset,
             candidate_window,
             &plan,
         )? {
@@ -952,13 +976,19 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
     }
 
     let Some(plan) =
-        build_alternate_stream_plan(copy_state.bucket_data_dir, manifest, candidate_window)?
+        build_alternate_stream_plan(
+            copy_state.bucket_data_dir,
+            manifest,
+            logical_offset,
+            candidate_window,
+        )?
     else {
         return Ok(None);
     };
     let Some(bytes) = read_alternate_stream_chunk_bytes(
         copy_state.bucket_data_dir,
         manifest,
+        logical_offset,
         candidate_window,
         &plan,
     )?
@@ -971,11 +1001,11 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
 
 fn read_alternate_stream_chunk_bytes(
     bucket_data_dir: &Path,
-    manifest: &CandidateChunkManifest,
+    _manifest: &CandidateChunkManifest,
+    logical_offset: u64,
     candidate_window: &CandidateChunkWindow,
     plan: &AlternateLogicalStreamPlan,
 ) -> Result<Option<Vec<u8>>> {
-    let logical_offset = candidate_logical_prefix_len(manifest, candidate_window.record_index);
     let bucket_offset = plan
         .stream_base_offset
         .checked_add(logical_offset)
@@ -1045,7 +1075,8 @@ fn resolved_matches_candidate_record(
 
 fn build_alternate_stream_plan(
     bucket_data_dir: &Path,
-    manifest: &CandidateChunkManifest,
+    _manifest: &CandidateChunkManifest,
+    logical_offset: u64,
     candidate_window: &CandidateChunkWindow,
 ) -> Result<Option<AlternateLogicalStreamPlan>> {
     for index_path in collect_pool_index_files(bucket_data_dir)? {
@@ -1058,9 +1089,8 @@ fn build_alternate_stream_plan(
             let record = parse_pool_index_record(&index_bytes[offset..offset + 32])?;
             let (bucket_segment_id, bucket_id) =
                 parse_pool_index_file_identity(bucket_data_dir, &index_path)?;
-            let Some(stream_base_offset) = u64::from(record.bucket_offset).checked_sub(
-                candidate_logical_prefix_len(manifest, candidate_window.record_index),
-            ) else {
+            let Some(stream_base_offset) = u64::from(record.bucket_offset).checked_sub(logical_offset)
+            else {
                 continue;
             };
             return Ok(Some(AlternateLogicalStreamPlan {
@@ -1071,15 +1101,6 @@ fn build_alternate_stream_plan(
         }
     }
     Ok(None)
-}
-
-fn candidate_logical_prefix_len(manifest: &CandidateChunkManifest, record_index: usize) -> u64 {
-    manifest
-        .records
-        .iter()
-        .take(record_index)
-        .map(|record| u64::from(record.logical_size))
-        .sum()
 }
 
 fn collect_pool_index_files(pool_root: &Path) -> Result<Vec<PathBuf>> {
@@ -1560,6 +1581,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: None,
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -1640,6 +1662,7 @@ mod tests {
                 records: vec![current, next],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -1706,6 +1729,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: None,
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -1761,6 +1785,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: None,
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -1818,6 +1843,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: None,
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -1886,6 +1912,7 @@ mod tests {
                 records: vec![candidate_record.clone()],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -1958,6 +1985,7 @@ mod tests {
                 records: vec![candidate_record.clone()],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: dict.clone(),
@@ -2037,6 +2065,7 @@ mod tests {
                 records: vec![current.clone(), next.clone()],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -2093,6 +2122,7 @@ mod tests {
                 records: vec![current.clone(), next.clone()],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -2176,6 +2206,7 @@ mod tests {
                 }],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -2340,6 +2371,7 @@ mod tests {
                 records: vec![current.clone(), next.clone()],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -2451,6 +2483,7 @@ mod tests {
                 records: vec![current.clone(), next.clone()],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -2562,6 +2595,7 @@ mod tests {
                 records: vec![current.clone(), next.clone()],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -2673,6 +2707,7 @@ mod tests {
                 records: vec![current.clone(), next.clone()],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -2739,6 +2774,7 @@ mod tests {
             target_label: "memory buffer",
             candidate_manifest: None,
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -2880,6 +2916,7 @@ mod tests {
                 records: vec![rec0.clone(), rec1.clone(), rec2.clone(), rec3.clone()],
             }),
             next_candidate_record_index: 0,
+            next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
@@ -2963,3 +3000,4 @@ mod tests {
         );
     }
 }
+

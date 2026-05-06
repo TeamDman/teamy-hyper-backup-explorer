@@ -234,7 +234,7 @@ if (Get-Command tracy-profiler.exe -ErrorAction SilentlyContinue) {
 $overallStopwatch.Stop()
 
 # Show-TracyCsvRanking -CapturePath $capturePath -Label "CSV top 50 inclusive by total %" -Top 50
-Show-TracyCsvRanking -CapturePath $capturePath -Label "CSV top 50 self time by total %" -SelfTime -Top 50
+Show-TracyCsvRanking -CapturePath $capturePath -Label "CSV top self time by total %" -SelfTime -Top 20
 # Show-TracyCsvRanking -CapturePath $capturePath -Label "CSV top 25 self time by mean" -SelfTime -SortBy Mean -Top 25
 
 Write-Host "Timing summary:"

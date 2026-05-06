@@ -625,7 +625,11 @@ impl BackupTreeState {
             scroll_offset_y
         )
         .entered();
-        self.expanded_paths.clear();
+        self.expanded_paths = expanded_paths
+            .iter()
+            .filter(|path| path.as_str() != "/")
+            .cloned()
+            .collect();
         self.scroll_offset_y = scroll_offset_y.max(0.0);
         let root = VirtualPath::default();
         info_span!("restore_backup_tree_root_directory").in_scope(|| {
@@ -661,7 +665,6 @@ impl BackupTreeState {
                     let Ok(next) = current.resolve(component) else {
                         break;
                     };
-                    self.expanded_paths.insert(next.render());
 
                     if !self.loaded_directories.contains_key(&next.render()) {
                         if current == root || child_entry.name_id().is_none() {
@@ -695,7 +698,11 @@ impl BackupTreeState {
             scroll_offset_y
         )
         .entered();
-        self.expanded_paths.clear();
+        self.expanded_paths = expanded_paths
+            .iter()
+            .filter(|path| path.as_str() != "/")
+            .cloned()
+            .collect();
         self.scroll_offset_y = scroll_offset_y.max(0.0);
         let root = VirtualPath::default();
         info_span!("restore_backup_tree_root_directory").in_scope(|| {
@@ -727,7 +734,7 @@ impl BackupTreeState {
                     let Ok(next) = current.resolve(component) else {
                         break;
                     };
-                    self.expanded_paths.insert(next.render());
+                    self.ensure_loaded_with(&next, &loader);
                     current = next;
                 }
             }
@@ -1099,6 +1106,41 @@ mod tests {
             )
         );
         assert_eq!(state.scroll_offset_y(), 128.0);
+    }
+
+    #[test]
+    fn backup_tree_state_restore_keeps_parent_collapsed_when_only_child_was_expanded() {
+        let mut state = BackupTreeState::default();
+        state.restore_persisted_view_with(&["/photos/trip".to_string()], 0.0, |path| {
+            match path.render().as_str() {
+                "/" => Ok(vec![directory_entry("photos", EntryKind::Directory)]),
+                "/photos" => Ok(vec![directory_entry("trip", EntryKind::Directory)]),
+                "/photos/trip" => Ok(vec![directory_entry("pic.jpg", EntryKind::File)]),
+                other => Err(eyre::eyre!("unexpected path {other}")),
+            }
+        });
+
+        let photos = VirtualPath::default()
+            .resolve("/photos")
+            .expect("photos should resolve");
+        let trip = VirtualPath::default()
+            .resolve("/photos/trip")
+            .expect("trip should resolve");
+
+        assert!(!state.is_expanded(&photos));
+        assert!(state.is_expanded(&trip));
+
+        state.toggle_expanded_with(&photos, |path| match path.render().as_str() {
+            "/photos" => Ok(vec![directory_entry("trip", EntryKind::Directory)]),
+            other => Err(eyre::eyre!("unexpected path {other}")),
+        });
+
+        let visible_paths = state
+            .visible_entries()
+            .into_iter()
+            .map(|entry| entry.path().render())
+            .collect::<Vec<_>>();
+        assert_eq!(visible_paths, ["/photos", "/photos/trip", "/photos/trip/pic.jpg"]);
     }
 
     #[test]
