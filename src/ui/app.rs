@@ -53,6 +53,8 @@ use std::sync::mpsc::TryRecvError;
 use std::thread;
 use std::thread::available_parallelism;
 use std::time::Duration;
+use tokio::runtime::Handle;
+use tokio::runtime::Runtime;
 use tokio::task::JoinSet;
 #[cfg(feature = "tracy")]
 use tracing::debug_span;
@@ -77,6 +79,7 @@ fn effective_preview_concurrent_loading_limit(configured_limit: usize) -> usize 
 /// This function will return an error if the native eframe UI fails to start.
 pub fn run_ui(initial_archive: Option<BackupArchive>) -> eyre::Result<()> {
     let title = "Teamy Hyper Backup Explorer".to_string();
+    let mut background_runtime = Some(UiBackgroundRuntime::new()?);
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 720.0]),
         ..Default::default()
@@ -85,13 +88,55 @@ pub fn run_ui(initial_archive: Option<BackupArchive>) -> eyre::Result<()> {
     eframe::run_native(
         &title,
         native_options,
-        Box::new(move |_cc| Ok(Box::new(HyperBackupUiApp::new(initial_archive.clone())))),
+        Box::new(move |_cc| {
+            let background_runtime = background_runtime
+                .take()
+                .ok_or_else(|| eyre!("UI background runtime should initialize once"))?;
+            Ok(Box::new(HyperBackupUiApp::new(
+                initial_archive.clone(),
+                background_runtime,
+            )))
+        }),
     )
     .map_err(|error| eyre!("Failed to run eframe: {error}"))
 }
 
 #[derive(Debug)]
+struct UiBackgroundRuntime {
+    runtime: Option<Runtime>,
+    handle: Handle,
+}
+
+impl UiBackgroundRuntime {
+    fn new() -> eyre::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("teamy-ui-bg")
+            .build()
+            .map_err(|error| eyre!("Failed to build UI background runtime: {error}"))?;
+        let handle = runtime.handle().clone();
+        Ok(Self {
+            runtime: Some(runtime),
+            handle,
+        })
+    }
+
+    fn handle(&self) -> &Handle {
+        &self.handle
+    }
+}
+
+impl Drop for UiBackgroundRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+#[derive(Debug)]
 struct HyperBackupUiApp {
+    background_runtime: UiBackgroundRuntime,
     archive: Option<BackupArchive>,
     active_backup_path: Option<PathBuf>,
     project: Option<AnnicurationProject>,
@@ -110,11 +155,15 @@ struct HyperBackupUiApp {
 }
 
 impl HyperBackupUiApp {
-    fn new(initial_archive: Option<BackupArchive>) -> Self {
+    fn new(
+        initial_archive: Option<BackupArchive>,
+        background_runtime: UiBackgroundRuntime,
+    ) -> Self {
         let active_backup_path = initial_archive
             .as_ref()
             .map(|archive| archive.bkpi_path().to_path_buf());
         Self {
+            background_runtime,
             archive: initial_archive,
             active_backup_path,
             project: None,
@@ -414,6 +463,9 @@ impl eframe::App for HyperBackupUiApp {
                 self.spawn_preview_jobs(ctx);
             }
         });
+
+        #[cfg(feature = "tracy")]
+        tracing::info!(message = "finished frame", tracy.frame_mark = true);
 
         self.persist_panel_layout_state();
         self.persist_backup_tree_view_state();
@@ -1244,7 +1296,7 @@ impl HyperBackupUiApp {
 
                 let worker_archive = archive.clone();
                 let result_sender = self.preview_load.result_sender.clone();
-                thread::spawn(move || {
+                self.background_runtime.handle().spawn_blocking(move || {
                     let () = {
                         #[cfg(feature = "tracy")]
                         let _span = debug_span!("load_preview_job").entered();
@@ -1803,12 +1855,15 @@ impl HyperBackupUiApp {
                 },
             );
             let archive = archive.clone();
-            self.queue.join_set.spawn_blocking(move || {
-                let result = ensure_decompressed_output_cancellable(&archive, &request, || {
-                    cancel.is_cancelled()
-                });
-                DecompressionJobResult { request, result }
-            });
+            self.queue.join_set.spawn_blocking_on(
+                move || {
+                    let result = ensure_decompressed_output_cancellable(&archive, &request, || {
+                        cancel.is_cancelled()
+                    });
+                    DecompressionJobResult { request, result }
+                },
+                self.background_runtime.handle(),
+            );
         }
     }
 

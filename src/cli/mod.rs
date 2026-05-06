@@ -62,6 +62,10 @@ impl Cli {
     pub fn invoke(self) -> eyre::Result<()> {
         let command = self.command_or_default();
 
+        if let Command::Ui(args) = command {
+            return args.invoke();
+        }
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

@@ -26,6 +26,6 @@ impl UiArgs {
             .as_deref()
             .map(BackupArchive::open)
             .transpose()?;
-        tokio::task::block_in_place(move || crate::ui::run_ui(archive))
+        crate::ui::run_ui(archive)
     }
 }
