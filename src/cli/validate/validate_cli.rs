@@ -2,14 +2,6 @@ use crate::hyper::BackupArchive;
 use crate::hyper::DirectoryEntry;
 use crate::hyper::EntryKind;
 use crate::hyper::VirtualPath;
-use crate::hyper::index::ChunkRefResolution;
-use crate::hyper::index::detect_continuation_entry_encoding;
-use crate::hyper::index::has_shard_at_offset;
-use crate::hyper::index::read_continuation_chunk_ref_entry;
-use crate::hyper::index::read_file_chunk_record;
-use crate::hyper::index::read_virtual_file_record;
-use crate::hyper::index::resolve_aux_chunk_ref;
-use crate::hyper::index::resolve_chunk_ref;
 use crate::ui::is_previewable_image_name;
 use crate::ui::validate_previewable_file_bytes;
 use arbitrary::Arbitrary;
@@ -23,7 +15,6 @@ use humansize::format_size;
 use humantime::format_duration;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 use tokio::task::JoinSet;
@@ -524,7 +515,22 @@ struct DiscoveryEventExtra {
     reason = "spawn_blocking requires owned inputs with 'static lifetimes"
 )]
 fn validate_target(archive: BackupArchive, target: ValidationTarget) -> ValidationOutcome {
+    let started_at = Instant::now();
+    debug!(
+        item = %target.path.render(),
+        item_size = target.logical_size,
+        item_size_human = %format_size(target.logical_size, DECIMAL),
+        item_compressed_size = target.compressed_size,
+        item_compressed_size_human = %format_size(target.compressed_size, DECIMAL),
+        "Validation worker started reading virtual file"
+    );
     let bytes = archive.read_virtual_file_bytes(&target.path);
+    debug!(
+        item = %target.path.render(),
+        elapsed = %format_duration(started_at.elapsed()),
+        result = if bytes.is_ok() { "ok" } else { "error" },
+        "Validation worker finished reading virtual file"
+    );
     match bytes {
         Ok(bytes) => {
             let known_type_decode_checked = is_previewable_image_name(&target.name);
@@ -672,24 +678,11 @@ impl<'a> ValidationTargetCollector<'a> {
                         *limit_remaining -= 1;
                     }
 
-                    let compressed_size =
-                        match estimate_virtual_file_compressed_size(self.archive, &entry) {
-                            Ok(compressed_size) => compressed_size,
-                            Err(error) => {
-                                debug!(
-                                    item_name = %entry.name,
-                                    item_size = entry.size,
-                                    error = %error,
-                                    "Falling back to logical size for compressed-byte estimate"
-                                );
-                                entry.size
-                            }
-                        };
                     let target = ValidationTarget {
                         path,
                         name: entry.name,
                         logical_size: entry.size,
-                        compressed_size,
+                        compressed_size: entry.size,
                     };
                     log_discovery_event(
                         "discover-target",
@@ -699,7 +692,7 @@ impl<'a> ValidationTargetCollector<'a> {
                         Some(DiscoveryEventExtra {
                             directory_children: None,
                             item_logical_size: Some(target.logical_size),
-                            item_compressed_size: Some(target.compressed_size),
+                            item_compressed_size: None,
                         }),
                     );
                     return Ok(Some(target));
@@ -759,192 +752,4 @@ fn format_bytes_per_second(bytes_per_second: f64) -> String {
         u64::MAX
     };
     format!("{}/s", format_size(bounded, DECIMAL))
-}
-
-fn estimate_virtual_file_compressed_size(
-    archive: &BackupArchive,
-    entry: &DirectoryEntry,
-) -> Result<u64> {
-    let Some(off_virtual_file) = entry.off_virtual_file else {
-        eyre::bail!("{} does not have an off_virtual_file pointer", entry.name);
-    };
-    let virtual_file_record =
-        read_virtual_file_record(archive.virtual_file_index_dir_path(), off_virtual_file)?;
-    let file_chunk_index_dir =
-        archive.file_chunk_index_dir_for_id(virtual_file_record.file_chunk_index_id)?;
-    let file_chunk_record = read_file_chunk_record(
-        file_chunk_index_dir,
-        u64::from(virtual_file_record.file_chunk_offset),
-    )?;
-    let chunk_index_dir = archive.chunk_index_dir();
-    let bucket_data_dir = archive.bucket_data_dir();
-    let mut remaining_logical_bytes = entry.size;
-    let mut total_compressed_bytes = 0_u64;
-
-    for &chunk_ref in &file_chunk_record.chunk_index_refs {
-        total_compressed_bytes = total_compressed_bytes.saturating_add(sum_resolved_chunk_ref(
-            &chunk_index_dir,
-            &bucket_data_dir,
-            chunk_ref,
-            &mut remaining_logical_bytes,
-        )?);
-        if remaining_logical_bytes == 0 {
-            break;
-        }
-    }
-
-    if remaining_logical_bytes != 0
-        && let Some(continuation) = file_chunk_record.continuation
-    {
-        total_compressed_bytes = total_compressed_bytes.saturating_add(sum_continuation_blocks(
-            file_chunk_index_dir,
-            &chunk_index_dir,
-            &bucket_data_dir,
-            &mut remaining_logical_bytes,
-            continuation,
-        )?);
-    }
-
-    Ok(total_compressed_bytes)
-}
-
-fn sum_resolved_chunk_ref(
-    chunk_index_dir: &Path,
-    bucket_data_dir: &Path,
-    chunk_ref: u64,
-    remaining_logical_bytes: &mut u64,
-) -> Result<u64> {
-    let resolved = resolve_chunk_ref(chunk_index_dir, bucket_data_dir, chunk_ref)?;
-    Ok(account_resolved_chunk(
-        ref_to_compressed_size(resolved),
-        remaining_logical_bytes,
-    ))
-}
-
-fn ref_to_compressed_size(resolution: ChunkRefResolution) -> Option<(u64, u64)> {
-    match resolution {
-        ChunkRefResolution::Data(resolved) => Some((
-            u64::from(resolved.index_entry.chunk_size),
-            u64::from(resolved.index_entry.original_size),
-        )),
-        ChunkRefResolution::Skip => None,
-    }
-}
-
-fn account_resolved_chunk(
-    chunk_sizes: Option<(u64, u64)>,
-    remaining_logical_bytes: &mut u64,
-) -> u64 {
-    let Some((compressed_size, logical_size)) = chunk_sizes else {
-        return 0;
-    };
-    *remaining_logical_bytes = remaining_logical_bytes.saturating_sub(logical_size);
-    compressed_size
-}
-
-fn sum_continuation_blocks(
-    file_chunk_index_dir: &Path,
-    chunk_index_dir: &Path,
-    bucket_data_dir: &Path,
-    remaining_logical_bytes: &mut u64,
-    continuation: crate::hyper::index::FileChunkContinuation,
-) -> Result<u64> {
-    let mut total_compressed_bytes = 0_u64;
-    let mut current_continuation = Some(continuation);
-    while *remaining_logical_bytes != 0 {
-        let Some(continuation) = current_continuation.take() else {
-            break;
-        };
-
-        let continuation_offset = continuation.table_offset + continuation.table_prefix_bytes;
-        if has_shard_at_offset(file_chunk_index_dir, continuation_offset) {
-            total_compressed_bytes =
-                total_compressed_bytes.saturating_add(sum_file_chunk_continuation_block(
-                    file_chunk_index_dir,
-                    chunk_index_dir,
-                    bucket_data_dir,
-                    remaining_logical_bytes,
-                    continuation_offset,
-                    &mut current_continuation,
-                )?);
-            continue;
-        }
-
-        if has_shard_at_offset(chunk_index_dir, continuation_offset) {
-            total_compressed_bytes =
-                total_compressed_bytes.saturating_add(sum_chunk_index_descriptor_run(
-                    chunk_index_dir,
-                    bucket_data_dir,
-                    remaining_logical_bytes,
-                    continuation_offset,
-                )?);
-            continue;
-        }
-
-        eyre::bail!(
-            "Continuation target {} does not exist in {} or {}",
-            continuation_offset,
-            file_chunk_index_dir.display(),
-            chunk_index_dir.display(),
-        );
-    }
-
-    Ok(total_compressed_bytes)
-}
-
-fn sum_file_chunk_continuation_block(
-    file_chunk_index_dir: &Path,
-    chunk_index_dir: &Path,
-    bucket_data_dir: &Path,
-    remaining_logical_bytes: &mut u64,
-    continuation_offset: u64,
-    current_continuation: &mut Option<crate::hyper::index::FileChunkContinuation>,
-) -> Result<u64> {
-    let continuation_encoding =
-        detect_continuation_entry_encoding(file_chunk_index_dir, continuation_offset)?;
-    let mut total_compressed_bytes = 0_u64;
-    let mut entry_offset = continuation_offset;
-
-    loop {
-        let entry = read_continuation_chunk_ref_entry(
-            file_chunk_index_dir,
-            entry_offset,
-            continuation_encoding,
-        )?;
-        let resolved = resolve_aux_chunk_ref(chunk_index_dir, bucket_data_dir, entry.chunk_ref)?;
-        total_compressed_bytes = total_compressed_bytes.saturating_add(account_resolved_chunk(
-            ref_to_compressed_size(resolved),
-            remaining_logical_bytes,
-        ));
-        if *remaining_logical_bytes == 0 {
-            break;
-        }
-
-        entry_offset = entry.next_entry_offset;
-        if let Some(next_continuation) = entry.next_continuation {
-            *current_continuation = Some(next_continuation);
-            break;
-        }
-    }
-
-    Ok(total_compressed_bytes)
-}
-
-fn sum_chunk_index_descriptor_run(
-    chunk_index_dir: &Path,
-    bucket_data_dir: &Path,
-    remaining_logical_bytes: &mut u64,
-    mut chunk_ref: u64,
-) -> Result<u64> {
-    let mut total_compressed_bytes = 0_u64;
-    while *remaining_logical_bytes != 0 {
-        let resolved = resolve_chunk_ref(chunk_index_dir, bucket_data_dir, chunk_ref)?;
-        total_compressed_bytes = total_compressed_bytes.saturating_add(account_resolved_chunk(
-            ref_to_compressed_size(resolved),
-            remaining_logical_bytes,
-        ));
-        chunk_ref += 29;
-    }
-
-    Ok(total_compressed_bytes)
 }

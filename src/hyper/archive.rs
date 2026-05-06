@@ -3,6 +3,8 @@ use crate::hyper::metadata::GuardConfigSnapshot;
 use crate::hyper::metadata::read_backup_version;
 use crate::hyper::metadata::read_guard_config;
 use crate::hyper::sqlite::FileInfoDatabaseSummary;
+use crate::hyper::sqlite::ShareDirectoryEntryRow;
+use crate::hyper::sqlite::ShareDirectoryQueryCache;
 use crate::hyper::sqlite::summarize_file_info_db;
 use crate::hyper::vfs::DirectoryEntry;
 use crate::hyper::vfs::VirtualPath;
@@ -14,7 +16,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use tracing::info_span;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct BackupArchive {
     bkpi_path: PathBuf,
     backup_root: PathBuf,
@@ -26,7 +28,25 @@ pub struct BackupArchive {
     local_file_db_path: PathBuf,
     virtual_file_index_dir: PathBuf,
     file_chunk_index_dirs: Vec<PathBuf>,
+    share_directory_cache: ShareDirectoryQueryCache,
 }
+
+impl PartialEq for BackupArchive {
+    fn eq(&self, other: &Self) -> bool {
+        self.bkpi_path == other.bkpi_path
+            && self.backup_root == other.backup_root
+            && self.share_root_dir == other.share_root_dir
+            && self.index_ver_path == other.index_ver_path
+            && self.target_ver_path == other.target_ver_path
+            && self.guard_config_path == other.guard_config_path
+            && self.local_bucket_db_path == other.local_bucket_db_path
+            && self.local_file_db_path == other.local_file_db_path
+            && self.virtual_file_index_dir == other.virtual_file_index_dir
+            && self.file_chunk_index_dirs == other.file_chunk_index_dirs
+    }
+}
+
+impl Eq for BackupArchive {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupStatus {
@@ -132,6 +152,7 @@ impl BackupArchive {
             local_file_db_path,
             virtual_file_index_dir,
             file_chunk_index_dirs,
+            share_directory_cache: ShareDirectoryQueryCache::default(),
         })
     }
 
@@ -168,6 +189,18 @@ impl BackupArchive {
             .ok_or_else(|| {
                 eyre::eyre!("Missing Config/file_chunk{file_chunk_index_id}.index directory")
             })
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the share database cannot be
+    /// opened or if its directory rows cannot be queried.
+    pub(crate) fn list_share_directory_rows(
+        &self,
+        path: &Path,
+        parent_name_id: &[u8],
+    ) -> Result<Vec<ShareDirectoryEntryRow>> {
+        self.share_directory_cache.list_rows(path, parent_name_id)
     }
 
     #[must_use]

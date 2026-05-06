@@ -1,6 +1,5 @@
 use crate::hyper::archive::BackupArchive;
 use crate::hyper::sqlite::ShareDirectoryEntryRow;
-use crate::hyper::sqlite::list_share_directory_rows;
 use eyre::Context;
 use eyre::Result;
 use eyre::bail;
@@ -157,7 +156,7 @@ pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec
         let entries = {
             #[cfg(feature = "tracy")]
             let _span = debug_span!("list_directory_load_segment_children").entered();
-            list_share_directory_rows(&share_db_path, &parent_name_id)?
+            archive.list_share_directory_rows(&share_db_path, &parent_name_id)?
         };
         let child = {
             #[cfg(feature = "tracy")]
@@ -184,7 +183,7 @@ pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec
     let entries = {
         #[cfg(feature = "tracy")]
         let _span = debug_span!("list_directory_load_target_children").entered();
-        list_share_directory_rows(&share_db_path, &parent_name_id)?
+        archive.list_share_directory_rows(&share_db_path, &parent_name_id)?
     };
     {
         #[cfg(feature = "tracy")]
@@ -228,7 +227,7 @@ pub fn list_directory_from_entry(
         bail!("Share database {} does not exist", share_db_path.display());
     }
 
-    let entries = list_share_directory_rows(&share_db_path, parent_name_id)?;
+    let entries = archive.list_share_directory_rows(&share_db_path, parent_name_id)?;
     Ok(entries.into_iter().map(map_share_row).collect())
 }
 

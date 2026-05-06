@@ -4,9 +4,13 @@ use rusqlite::Connection;
 use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 #[cfg(feature = "tracy")]
 use tracing::debug_span;
 
@@ -63,6 +67,18 @@ enum CandidateChunkBlobKind {
     Ignore,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ShareDirectoryQueryCache {
+    latest_version_ids: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    rows_by_parent: Arc<Mutex<HashMap<ShareDirectoryCacheKey, Vec<ShareDirectoryEntryRow>>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShareDirectoryCacheKey {
+    path: PathBuf,
+    parent_name_id: Vec<u8>,
+}
+
 impl CandidateChunkManifest {
     #[must_use]
     pub fn total_logical_size(&self) -> u64 {
@@ -70,6 +86,37 @@ impl CandidateChunkManifest {
             .iter()
             .map(|record| u64::from(record.logical_size))
             .sum()
+    }
+}
+
+impl ShareDirectoryQueryCache {
+    /// # Errors
+    ///
+    /// This function will return an error if the share database cannot be
+    /// opened, if the latest version cannot be determined, or if the directory
+    /// query fails.
+    pub fn list_rows(&self, path: &Path, parent_name_id: &[u8]) -> Result<Vec<ShareDirectoryEntryRow>> {
+        let key = ShareDirectoryCacheKey {
+            path: path.to_path_buf(),
+            parent_name_id: parent_name_id.to_vec(),
+        };
+        if let Some(rows) = lock_or_recover(&self.rows_by_parent).get(&key).cloned() {
+            return Ok(rows);
+        }
+
+        let latest_version_id = if let Some(version_id) =
+            lock_or_recover(&self.latest_version_ids).get(path).copied()
+        {
+            version_id
+        } else {
+            let version_id = query_share_latest_version_id(path)?;
+            lock_or_recover(&self.latest_version_ids).insert(path.to_path_buf(), version_id);
+            version_id
+        };
+
+        let rows = query_share_directory_rows(path, parent_name_id, latest_version_id)?;
+        let mut cache = lock_or_recover(&self.rows_by_parent);
+        Ok(cache.entry(key).or_insert_with(|| rows.clone()).clone())
     }
 }
 
@@ -111,19 +158,33 @@ pub fn list_share_directory_rows(
     #[cfg(feature = "tracy")]
     let _span = debug_span!("list_share_directory_rows").entered();
 
+    let latest_version_id = query_share_latest_version_id(path)?;
+    query_share_directory_rows(path, parent_name_id, latest_version_id)
+}
+
+fn query_share_latest_version_id(path: &Path) -> Result<u64> {
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .wrap_err_with(|| format!("Failed to open {} read-only", path.display()))?;
+
+    query_u64(
+        &connection,
+        "SELECT COALESCE(MAX(version_id), 0) FROM version_list",
+    )
+}
+
+fn query_share_directory_rows(
+    path: &Path,
+    parent_name_id: &[u8],
+    latest_version_id: u64,
+) -> Result<Vec<ShareDirectoryEntryRow>> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("query_share_directory_rows").entered();
+
     let connection = {
         #[cfg(feature = "tracy")]
         let _span = debug_span!("open_share_directory_db").entered();
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .wrap_err_with(|| format!("Failed to open {} read-only", path.display()))?
-    };
-    let latest_version_id = {
-        #[cfg(feature = "tracy")]
-        let _span = debug_span!("query_latest_share_version_id").entered();
-        query_u64(
-            &connection,
-            "SELECT COALESCE(MAX(version_id), 0) FROM version_list",
-        )?
     };
 
     let mut statement = {
@@ -182,6 +243,10 @@ pub fn list_share_directory_rows(
     };
 
     Ok(rows)
+}
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// # Errors
@@ -427,8 +492,62 @@ fn query_u64(connection: &Connection, sql: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::CandidateChunkManifestSource;
+    use super::ShareDirectoryQueryCache;
     use super::load_candidate_chunk_manifest;
     use rusqlite::params;
+
+    #[test]
+    fn caches_share_directory_rows_in_memory() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let db_path = temp_dir.path().join("1.db");
+        let connection = rusqlite::Connection::open(&db_path).expect("temp db should open");
+        connection
+            .execute_batch(
+                "CREATE TABLE version_list(
+                    name_id_v2 BLOB,
+                    file_name TEXT,
+                    mode INTEGER,
+                    size INTEGER,
+                    off_virtual_file INTEGER,
+                    pname_id_v2 BLOB,
+                    version_id INTEGER,
+                    status TEXT
+                );",
+            )
+            .expect("schema should create");
+        connection
+            .execute(
+                "INSERT INTO version_list(
+                    name_id_v2, file_name, mode, size, off_virtual_file, pname_id_v2, version_id, status
+                ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    vec![0x10_u8, 0x20],
+                    "child.txt",
+                    0x8000_u32,
+                    123_i64,
+                    456_i64,
+                    vec![0xAA_u8, 0xBB],
+                    7_i64,
+                    "N",
+                ],
+            )
+            .expect("row should insert");
+        drop(connection);
+
+        let cache = ShareDirectoryQueryCache::default();
+        let rows = cache
+            .list_rows(&db_path, &[0xAA, 0xBB])
+            .expect("first cached query should succeed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].file_name, "child.txt");
+
+        std::fs::remove_file(&db_path).expect("db should remove after first load");
+
+        let cached_rows = cache
+            .list_rows(&db_path, &[0xAA, 0xBB])
+            .expect("cached query should succeed after file removal");
+        assert_eq!(cached_rows, rows);
+    }
 
     #[test]
     fn parses_candidate_chunk_manifest_records() {

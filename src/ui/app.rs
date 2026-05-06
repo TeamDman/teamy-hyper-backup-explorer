@@ -550,6 +550,7 @@ impl HyperBackupUiApp {
         if ctx.input(|input| input.viewport().close_requested()) {
             info_span!("frame_handle_close_request").in_scope(|| {
                 self.begin_shutdown();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             });
         }
     }
@@ -761,6 +762,7 @@ struct PreviewLoadState {
     hover_seen_this_frame: bool,
     visible_candidates: BTreeMap<String, VisiblePreviewCandidate>,
     jobs: BTreeMap<String, PreviewJobHandle>,
+    next_request_order: u64,
     result_sender: Sender<PreviewJobResult>,
     result_receiver: Receiver<PreviewJobResult>,
 }
@@ -774,6 +776,7 @@ impl Default for PreviewLoadState {
             hover_seen_this_frame: false,
             visible_candidates: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            next_request_order: 0,
             result_sender,
             result_receiver,
         }
@@ -909,6 +912,7 @@ struct PreviewJobHandle {
     request: PreviewJobRequest,
     state: PreviewJobState,
     cancel: PreviewCancellationToken,
+    request_order: u64,
 }
 
 #[derive(Debug)]
@@ -1356,9 +1360,8 @@ impl HyperBackupUiApp {
 
     fn handle_preview_result(&mut self, ctx: &egui::Context, job_result: PreviewJobResult) {
         self.preview_load.jobs.remove(&job_result.path.render());
-        if job_result.cancelled || matches!(job_result.result, LoadedPreviewResult::Cancelled) {
-            return;
-        }
+        let was_cancelled =
+            job_result.cancelled || matches!(job_result.result, LoadedPreviewResult::Cancelled);
 
         self.state.preview_cache_mut().store_loaded_result(
             ctx,
@@ -1378,6 +1381,14 @@ impl HyperBackupUiApp {
         let Some(pending) = self.preview_load.pending_selection.take() else {
             return;
         };
+        if was_cancelled {
+            self.state.backup_tree_mut().clear_pending_selection();
+            self.status_message = Some(format!(
+                "Preview load cancelled for {}",
+                pending.path.render()
+            ));
+            return;
+        }
         self.apply_selection_now(pending.view, &pending.path, &pending.entry, pending.request);
     }
 
@@ -1491,11 +1502,15 @@ impl HyperBackupUiApp {
         if let Some(handle) = self.preview_load.jobs.get_mut(&key) {
             if priority > handle.request.priority {
                 handle.request.priority = priority;
+                handle.request_order = self.preview_load.next_request_order;
+                self.preview_load.next_request_order += 1;
             }
             handle.request.entry = entry;
             return;
         }
 
+        let request_order = self.preview_load.next_request_order;
+        self.preview_load.next_request_order += 1;
         self.preview_load.jobs.insert(
             key,
             PreviewJobHandle {
@@ -1506,6 +1521,7 @@ impl HyperBackupUiApp {
                 },
                 state: PreviewJobState::Pending,
                 cancel: PreviewCancellationToken::new(),
+                request_order,
             },
         );
     }
@@ -1593,16 +1609,16 @@ impl HyperBackupUiApp {
             .jobs
             .iter()
             .filter(|(_, handle)| handle.state == PreviewJobState::Pending)
-            .map(|(path, handle)| (path.clone(), handle.request.priority))
+            .map(|(path, handle)| (path.clone(), handle.request.priority, handle.request_order))
             .collect::<Vec<_>>();
-        pending_paths.sort_by_key(|entry| Reverse(entry.1));
+        pending_paths.sort_by_key(|entry| (Reverse(entry.1), entry.2));
 
         let capacity = max_running_preview_jobs.saturating_sub(running);
         let () = {
             #[cfg(feature = "tracy")]
             let _span = debug_span!("spawn_preview_jobs").entered();
 
-            for (path, _) in pending_paths.into_iter().take(capacity) {
+            for (path, _, _) in pending_paths.into_iter().take(capacity) {
                 let Some(handle) = self.preview_load.jobs.get_mut(&path) else {
                     continue;
                 };
@@ -2348,6 +2364,7 @@ mod tests {
                 },
                 state: PreviewJobState::Pending,
                 cancel: PreviewCancellationToken::new(),
+                request_order: 0,
             },
         );
 
