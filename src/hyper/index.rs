@@ -7,6 +7,8 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::path::Path;
+#[cfg(feature = "tracy")]
+use tracing::debug_span;
 
 const SHARD_SIZE_BYTES: u64 = 8 * 1024 * 1024;
 const VIRTUAL_FILE_RECORD_LEN: usize = 56;
@@ -278,14 +280,21 @@ pub fn read_bucket_chunk_bytes(
     bucket_offset: u32,
     chunk_size: u32,
 ) -> Result<Vec<u8>> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("read_bucket_chunk_bytes").entered();
+
     let bucket_path = bucket_data_dir
         .join(bucket_segment_id.to_string())
         .join(format!("{bucket_id}.bucket"));
-    read_file_bytes_at(
-        &bucket_path,
-        u64::from(bucket_offset),
-        usize::try_from(chunk_size)?,
-    )
+    {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("read_bucket_file_range").entered();
+        read_file_bytes_at(
+            &bucket_path,
+            u64::from(bucket_offset),
+            usize::try_from(chunk_size)?,
+        )
+    }
 }
 
 /// # Errors

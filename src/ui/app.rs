@@ -51,6 +51,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::TryRecvError;
 use std::thread;
+use std::thread::available_parallelism;
 use std::time::Duration;
 use tokio::task::JoinSet;
 #[cfg(feature = "tracy")]
@@ -58,7 +59,18 @@ use tracing::debug_span;
 use tracing::info_span;
 
 const HOVER_PREFETCH_DELAY_SECONDS: f64 = 0.2;
-const MAX_RUNNING_PREVIEW_JOBS: usize = 4;
+
+fn max_running_preview_jobs() -> usize {
+    available_parallelism().map_or(4, std::num::NonZeroUsize::get)
+}
+
+fn effective_preview_concurrent_loading_limit(configured_limit: usize) -> usize {
+    if configured_limit == 0 {
+        return max_running_preview_jobs();
+    }
+
+    configured_limit.clamp(1, 64)
+}
 
 /// # Errors
 ///
@@ -376,12 +388,14 @@ impl eframe::App for HyperBackupUiApp {
                 let mut actions = Vec::new();
                 let queue_snapshot = self.queue.snapshot();
                 let preview_target = self.preview_display_target();
+                let preview_concurrent_loading_limit = self.preview_concurrent_loading_limit();
                 let warming_preview_paths = self.preview_load.warming_paths();
                 let cached_preview_paths = self.state.preview_cache().cached_result_paths();
                 let mut behavior = HyperBackupUiBehavior::new(
                     archive,
                     &mut self.state,
                     Some(project.config()),
+                    preview_concurrent_loading_limit,
                     Some(project.projection()),
                     Some(&queue_snapshot),
                     preview_target.as_ref(),
@@ -851,6 +865,28 @@ impl HyperBackupUiApp {
                         self.queue.concurrency_limit
                     ));
                 }
+                HyperBackupUiAction::SetPreviewConcurrentLoadingLimit(limit) => {
+                    let Some(project) = self.project.as_mut() else {
+                        return;
+                    };
+                    let normalized_limit = limit.min(64);
+                    if let Err(error) =
+                        project.set_preview_concurrent_loading_limit(normalized_limit)
+                    {
+                        self.status_message = Some(format!(
+                            "Failed to update preview concurrent loading limit: {error}"
+                        ));
+                        return;
+                    }
+                    self.status_message = Some(if normalized_limit == 0 {
+                        format!(
+                            "Preview concurrent loading limit set to auto ({})",
+                            self.preview_concurrent_loading_limit()
+                        )
+                    } else {
+                        format!("Preview concurrent loading limit set to {normalized_limit}")
+                    });
+                }
                 HyperBackupUiAction::DequeueDecompression(output_path) => {
                     if self.queue.projection.dequeue_output(&output_path).is_some() {
                         self.status_message = Some(format!("Dequeued {}", output_path.display()));
@@ -866,6 +902,16 @@ impl HyperBackupUiApp {
             return;
         };
         self.queue.concurrency_limit = project.config().decompression_concurrency_limit.max(1);
+    }
+
+    fn preview_concurrent_loading_limit(&self) -> usize {
+        self.project
+            .as_ref()
+            .map_or_else(max_running_preview_jobs, |project| {
+                effective_preview_concurrent_loading_limit(
+                    project.config().preview_concurrent_loading_limit,
+                )
+            })
     }
 
     fn request_selection(
@@ -1147,6 +1193,8 @@ impl HyperBackupUiApp {
             return;
         };
 
+        let max_running_preview_jobs = self.preview_concurrent_loading_limit();
+
         let visible_paths = self
             .preview_load
             .visible_candidates
@@ -1167,7 +1215,7 @@ impl HyperBackupUiApp {
                 handle.state == PreviewJobState::Running && !handle.cancel.is_cancelled()
             })
             .count();
-        if running >= MAX_RUNNING_PREVIEW_JOBS {
+        if running >= max_running_preview_jobs {
             return;
         }
 
@@ -1181,7 +1229,7 @@ impl HyperBackupUiApp {
             .collect::<Vec<_>>();
         pending_paths.sort_by_key(|entry| Reverse(entry.1));
 
-        let capacity = MAX_RUNNING_PREVIEW_JOBS.saturating_sub(running);
+        let capacity = max_running_preview_jobs.saturating_sub(running);
         let () = {
             #[cfg(feature = "tracy")]
             let _span = debug_span!("spawn_preview_jobs").entered();

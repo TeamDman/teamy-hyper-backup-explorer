@@ -130,6 +130,7 @@ pub struct HyperBackupUiBehavior<'a> {
     archive: &'a BackupArchive,
     state: &'a mut HyperBackupUiState,
     project_config: Option<&'a AnnicurationProjectConfig>,
+    preview_concurrent_loading_limit: usize,
     projection: Option<&'a EventProjection>,
     queue_snapshot: Option<&'a DecompressionQueueSnapshot>,
     preview_target: Option<&'a PreviewDisplayTarget>,
@@ -151,6 +152,7 @@ impl<'a> HyperBackupUiBehavior<'a> {
         archive: &'a BackupArchive,
         state: &'a mut HyperBackupUiState,
         project_config: Option<&'a AnnicurationProjectConfig>,
+        preview_concurrent_loading_limit: usize,
         projection: Option<&'a EventProjection>,
         queue_snapshot: Option<&'a DecompressionQueueSnapshot>,
         preview_target: Option<&'a PreviewDisplayTarget>,
@@ -166,6 +168,7 @@ impl<'a> HyperBackupUiBehavior<'a> {
             archive,
             state,
             project_config,
+            preview_concurrent_loading_limit,
             projection,
             queue_snapshot,
             preview_target,
@@ -229,6 +232,7 @@ pub enum HyperBackupUiAction {
     SyncDecompressionQueue,
     SetDecompressionPaused(bool),
     SetDecompressionConcurrency(usize),
+    SetPreviewConcurrentLoadingLimit(usize),
     DequeueDecompression(PathBuf),
     StartFileTypeScan,
 }
@@ -341,25 +345,7 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                 );
             }
             HyperBackupUiPane::Inspector => {
-                let preview_cache_stats = self.state.preview_cache().stats();
-                let pending_selection_path = self
-                    .state
-                    .backup_tree()
-                    .pending_selection_path()
-                    .map(ToOwned::to_owned);
-                let (backup_tree, preview_cache, preview_workspace) =
-                    self.state.backup_tree_preview_cache_and_workspace();
-                draw_inspector_pane(
-                    ui,
-                    self.archive,
-                    backup_tree,
-                    preview_workspace,
-                    self.preview_target,
-                    pending_selection_path.as_deref(),
-                    preview_cache,
-                    preview_cache_stats,
-                    self.projection,
-                );
+                self.draw_inspector_ui(ui);
             }
         }
 
@@ -371,6 +357,33 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
             all_panes_must_have_tabs: true,
             ..Default::default()
         }
+    }
+}
+
+impl HyperBackupUiBehavior<'_> {
+    fn draw_inspector_ui(&mut self, ui: &mut egui::Ui) {
+        let preview_cache_stats = self.state.preview_cache().stats();
+        let pending_selection_path = self
+            .state
+            .backup_tree()
+            .pending_selection_path()
+            .map(ToOwned::to_owned);
+        let (backup_tree, preview_cache, preview_workspace) =
+            self.state.backup_tree_preview_cache_and_workspace();
+        draw_inspector_pane(
+            ui,
+            self.archive,
+            backup_tree,
+            preview_workspace,
+            self.preview_target,
+            pending_selection_path.as_deref(),
+            preview_cache,
+            preview_cache_stats,
+            self.project_config,
+            self.preview_concurrent_loading_limit,
+            self.projection,
+            self.actions,
+        );
     }
 }
 
@@ -1071,7 +1084,10 @@ fn draw_inspector_pane(
     pending_selection_path: Option<&str>,
     preview_cache: &mut PreviewCache,
     preview_cache_stats: PreviewCacheStats,
+    project_config: Option<&AnnicurationProjectConfig>,
+    preview_concurrent_loading_limit: usize,
     projection: Option<&EventProjection>,
+    actions: &mut Vec<HyperBackupUiAction>,
 ) {
     let selected_entries = tree_state.selected_entries();
 
@@ -1111,6 +1127,9 @@ fn draw_inspector_pane(
                 preview_target,
                 pending_selection_path,
                 preview_cache,
+                project_config,
+                preview_concurrent_loading_limit,
+                actions,
             );
 
             if !selected_entries.is_empty() {
@@ -1140,14 +1159,39 @@ fn draw_inspector_pane(
         });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preview inspector rendering combines preview state, settings, cache, and actions"
+)]
 fn draw_preview_inspector_section(
     ui: &mut egui::Ui,
     preview_workspace: &PreviewWorkspaceState,
     preview_target: Option<&PreviewDisplayTarget>,
     pending_selection_path: Option<&str>,
     preview_cache: &mut PreviewCache,
+    project_config: Option<&AnnicurationProjectConfig>,
+    preview_concurrent_loading_limit: usize,
+    actions: &mut Vec<HyperBackupUiAction>,
 ) {
     ui.label("Preview details");
+    if let Some(project_config) = project_config {
+        let mut configured_limit = project_config.preview_concurrent_loading_limit;
+        ui.horizontal(|ui| {
+            ui.label("preview concurrent loading limit");
+            let response = ui.add(egui::DragValue::new(&mut configured_limit).range(0..=64));
+            if response.changed() {
+                actions.push(HyperBackupUiAction::SetPreviewConcurrentLoadingLimit(
+                    configured_limit,
+                ));
+            }
+        });
+        if configured_limit == 0 {
+            ui.small(format!(
+                "0 = auto; current effective limit: {preview_concurrent_loading_limit}"
+            ));
+        }
+    }
+
     if let Some(preview_target) = preview_target {
         ui.monospace(format!("path: {}", preview_target.path().render()));
         ui.monospace(format!("source: {:?}", preview_target.source()));

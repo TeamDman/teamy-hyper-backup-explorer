@@ -26,6 +26,7 @@ const RECENT_PROJECTS_FILE: &str = "recent-projects.json";
 const INDICATED_DIR: &str = "indicated";
 const PROJECT_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_PREVIEW_CACHE_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_PREVIEW_CONCURRENT_LOADING_LIMIT: usize = 0;
 const DEFAULT_DECOMPRESSION_CONCURRENCY_LIMIT: usize = 2;
 const DEFAULT_MAX_RECENT_PROJECTS: usize = 20;
 
@@ -42,6 +43,8 @@ pub struct AnnicurationProjectConfig {
     pub indication_presets: Vec<String>,
     pub decompress_indications: Vec<String>,
     pub preview_cache_limit_bytes: usize,
+    #[facet(default)]
+    pub preview_concurrent_loading_limit: usize,
     pub decompression_concurrency_limit: usize,
     #[facet(default)]
     pub ui_state: AnnicurationProjectUiState,
@@ -82,6 +85,8 @@ struct PersistedAnnicurationProjectConfig {
     indication_presets: Vec<String>,
     decompress_indications: Vec<String>,
     preview_cache_limit_bytes: usize,
+    #[facet(default)]
+    preview_concurrent_loading_limit: usize,
     decompression_concurrency_limit: usize,
     #[facet(default)]
     ui_state: AnnicurationProjectUiState,
@@ -344,6 +349,7 @@ impl AnnicurationProjectConfig {
             indication_presets: vec!["keep".to_string(), "skip".to_string(), "maybe".to_string()],
             decompress_indications: vec!["keep".to_string()],
             preview_cache_limit_bytes: DEFAULT_PREVIEW_CACHE_LIMIT_BYTES,
+            preview_concurrent_loading_limit: DEFAULT_PREVIEW_CONCURRENT_LOADING_LIMIT,
             decompression_concurrency_limit: DEFAULT_DECOMPRESSION_CONCURRENCY_LIMIT,
             ui_state: AnnicurationProjectUiState::default(),
         }
@@ -582,6 +588,19 @@ impl AnnicurationProject {
             view_id: view_id.to_string(),
             selected_virtual_paths,
         })?;
+        Ok(true)
+    }
+
+    /// # Errors
+    ///
+    /// This function will return an error if project config persistence fails.
+    pub fn set_preview_concurrent_loading_limit(&mut self, limit: usize) -> Result<bool> {
+        if self.config.preview_concurrent_loading_limit == limit {
+            return Ok(false);
+        }
+
+        self.config.preview_concurrent_loading_limit = limit;
+        write_project_config(&self.home.join(PROJECT_CONFIG_FILE), &self.config)?;
         Ok(true)
     }
 
@@ -1394,6 +1413,7 @@ impl From<&AnnicurationProjectConfig> for PersistedAnnicurationProjectConfig {
             indication_presets: config.indication_presets.clone(),
             decompress_indications: config.decompress_indications.clone(),
             preview_cache_limit_bytes: config.preview_cache_limit_bytes,
+            preview_concurrent_loading_limit: config.preview_concurrent_loading_limit,
             decompression_concurrency_limit: config.decompression_concurrency_limit,
             ui_state: config.ui_state.clone(),
         }
@@ -1415,6 +1435,7 @@ impl From<PersistedAnnicurationProjectConfig> for AnnicurationProjectConfig {
             indication_presets: config.indication_presets,
             decompress_indications: config.decompress_indications,
             preview_cache_limit_bytes: config.preview_cache_limit_bytes,
+            preview_concurrent_loading_limit: config.preview_concurrent_loading_limit,
             decompression_concurrency_limit: config.decompression_concurrency_limit,
             ui_state: config.ui_state,
         }

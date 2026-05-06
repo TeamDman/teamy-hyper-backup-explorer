@@ -32,6 +32,8 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(feature = "tracy")]
+use tracing::debug_span;
 
 const MAX_LZ4_DICT_BYTES: usize = 64 * 1024;
 
@@ -96,22 +98,54 @@ pub fn read_virtual_file_bytes_cancellable(
     source: &VirtualPath,
     should_cancel: impl FnMut() -> bool,
 ) -> Result<Vec<u8>> {
-    let entry = archive.resolve_entry(source)?;
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("read_virtual_file_bytes_cancellable").entered();
+
+    let entry = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("resolve_virtual_read_entry").entered();
+        archive.resolve_entry(source)?
+    };
+    read_virtual_file_bytes_from_entry_cancellable(archive, source, &entry, should_cancel)
+}
+
+/// # Errors
+///
+/// This function will return an error if the provided source entry is not a
+/// file, if the file format requires unsupported transforms, if reading fails,
+/// or if the operation is cancelled.
+pub fn read_virtual_file_bytes_from_entry_cancellable(
+    archive: &BackupArchive,
+    source: &VirtualPath,
+    entry: &crate::hyper::DirectoryEntry,
+    should_cancel: impl FnMut() -> bool,
+) -> Result<Vec<u8>> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("read_virtual_file_bytes_from_entry_cancellable").entered();
+
     if entry.kind != EntryKind::File {
         bail!("{} is not a file", source.render());
     }
 
     let capacity = usize::try_from(entry.size)
         .wrap_err_with(|| format!("{} is too large to buffer in memory", source.render()))?;
-    let mut output = Vec::with_capacity(capacity);
-    write_virtual_file_to_writer(
-        archive,
-        source,
-        &entry,
-        &mut output,
-        "memory buffer",
-        should_cancel,
-    )?;
+    let mut output = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("allocate_virtual_read_buffer").entered();
+        Vec::with_capacity(capacity)
+    };
+    let () = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("copy_virtual_file_to_memory_buffer").entered();
+        write_virtual_file_to_writer(
+            archive,
+            source,
+            entry,
+            &mut output,
+            "memory buffer",
+            should_cancel,
+        )?;
+    };
     Ok(output)
 }
 
@@ -131,88 +165,88 @@ fn write_virtual_file_to_writer<W: Write>(
         bail!("operation cancelled while reading {}", source.render());
     }
 
-    let Some(off_virtual_file) = entry.off_virtual_file else {
-        bail!(
-            "{} does not have an off_virtual_file pointer",
-            source.render()
-        );
-    };
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("write_virtual_file_to_writer").entered();
 
-    let virtual_record =
-        read_virtual_file_record(archive.virtual_file_index_dir_path(), off_virtual_file)?;
-    let file_chunk_index_dir =
-        archive.file_chunk_index_dir_for_id(virtual_record.file_chunk_index_id)?;
-    let file_chunk_record = read_file_chunk_record(
-        file_chunk_index_dir,
-        u64::from(virtual_record.file_chunk_offset),
-    )?;
-    let candidate_manifest = if let Some(name_id) = entry.name_id.as_deref() {
-        load_candidate_chunk_manifest(&archive.candidate_chunk_db_path(), name_id)?
-    } else {
-        None
+    let (file_chunk_index_dir, file_chunk_record, candidate_manifest) = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("prepare_virtual_file_copy").entered();
+
+        let Some(off_virtual_file) = entry.off_virtual_file else {
+            bail!(
+                "{} does not have an off_virtual_file pointer",
+                source.render()
+            );
+        };
+
+        let virtual_record = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("read_virtual_file_record").entered();
+            read_virtual_file_record(archive.virtual_file_index_dir_path(), off_virtual_file)?
+        };
+        let file_chunk_index_dir =
+            archive.file_chunk_index_dir_for_id(virtual_record.file_chunk_index_id)?;
+        let file_chunk_record = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("read_file_chunk_record").entered();
+            read_file_chunk_record(
+                file_chunk_index_dir,
+                u64::from(virtual_record.file_chunk_offset),
+            )?
+        };
+        let candidate_manifest = if let Some(name_id) = entry.name_id.as_deref() {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("load_candidate_chunk_manifest").entered();
+            load_candidate_chunk_manifest(&archive.candidate_chunk_db_path(), name_id)?
+        } else {
+            None
+        };
+
+        (file_chunk_index_dir, file_chunk_record, candidate_manifest)
     };
     let chunk_index_dir = archive.chunk_index_dir();
     let bucket_data_dir = archive.bucket_data_dir();
     let mut remaining = entry.size;
-    let mut copy_state = CopyState {
-        chunk_index_dir: &chunk_index_dir,
-        bucket_data_dir: &bucket_data_dir,
-        source,
-        initial_size: entry.size,
-        target_label,
-        candidate_manifest,
-        next_candidate_record_index: 0,
-        alternate_stream_plan: None,
-        descriptor_recovery_plan: None,
-        lz4_dict: Vec::new(),
-        output,
-        should_cancel: Box::new(should_cancel),
+    let mut copy_state = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("initialize_virtual_file_copy_state").entered();
+        CopyState {
+            chunk_index_dir: &chunk_index_dir,
+            bucket_data_dir: &bucket_data_dir,
+            source,
+            initial_size: entry.size,
+            target_label,
+            candidate_manifest,
+            next_candidate_record_index: 0,
+            alternate_stream_plan: None,
+            descriptor_recovery_plan: None,
+            lz4_dict: Vec::new(),
+            output,
+            should_cancel: Box::new(should_cancel),
+        }
     };
 
-    for chunk_ref in file_chunk_record.chunk_index_refs {
-        copy_state.check_cancelled()?;
-
-        let candidate_window = copy_state.peek_candidate_window(chunk_ref);
-        let resolved = match resolve_chunk_ref(
-            copy_state.chunk_index_dir,
-            copy_state.bucket_data_dir,
-            chunk_ref,
-        ) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                let recovered = try_recover_descriptor_chunk_ref(
-                    &mut copy_state,
-                    candidate_window.as_ref(),
-                    &error,
-                )?;
-                match recovered {
-                    Some(resolved) => ChunkRefResolution::Data(resolved),
-                    None => return Err(error),
-                }
-            }
-        };
-        remaining = match resolved {
-            ChunkRefResolution::Data(resolved) => {
-                write_resolved_chunk(&mut copy_state, remaining, chunk_ref, &resolved)?
-            }
-            ChunkRefResolution::Skip => remaining,
-        };
-        if remaining == 0 {
-            break;
-        }
-    }
+    remaining = copy_primary_chunk_refs(
+        &mut copy_state,
+        remaining,
+        &file_chunk_record.chunk_index_refs,
+    )?;
 
     if remaining != 0
         && let Some(continuation) = file_chunk_record.continuation
     {
         copy_state.check_cancelled()?;
 
-        remaining = copy_continuation_blocks(
-            file_chunk_index_dir,
-            &mut copy_state,
-            remaining,
-            continuation,
-        )?;
+        remaining = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("copy_continuation_blocks").entered();
+            copy_continuation_blocks(
+                file_chunk_index_dir,
+                &mut copy_state,
+                remaining,
+                continuation,
+            )?
+        };
     }
 
     if remaining != 0 {
@@ -224,6 +258,55 @@ fn write_virtual_file_to_writer<W: Write>(
     }
 
     Ok(entry.size)
+}
+
+fn copy_primary_chunk_refs<W: Write>(
+    copy_state: &mut CopyState<'_, W>,
+    remaining: u64,
+    chunk_index_refs: &[u64],
+) -> Result<u64> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("copy_primary_chunk_refs").entered();
+
+    let mut remaining = remaining;
+    for &chunk_ref in chunk_index_refs {
+        copy_state.check_cancelled()?;
+
+        let candidate_window = copy_state.peek_candidate_window(chunk_ref);
+        let resolved = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("resolve_chunk_ref").entered();
+            match resolve_chunk_ref(
+                copy_state.chunk_index_dir,
+                copy_state.bucket_data_dir,
+                chunk_ref,
+            ) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    let recovered = try_recover_descriptor_chunk_ref(
+                        copy_state,
+                        candidate_window.as_ref(),
+                        &error,
+                    )?;
+                    match recovered {
+                        Some(resolved) => ChunkRefResolution::Data(resolved),
+                        None => return Err(error),
+                    }
+                }
+            }
+        };
+        remaining = match resolved {
+            ChunkRefResolution::Data(resolved) => {
+                write_resolved_chunk(copy_state, remaining, chunk_ref, &resolved)?
+            }
+            ChunkRefResolution::Skip => remaining,
+        };
+        if remaining == 0 {
+            break;
+        }
+    }
+
+    Ok(remaining)
 }
 
 struct CopyState<'a, W: Write> {
@@ -330,9 +413,15 @@ fn write_resolved_chunk<W: Write>(
 ) -> Result<u64> {
     copy_state.check_cancelled()?;
 
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("write_resolved_chunk").entered();
+
     let candidate_window = copy_state.next_candidate_window(chunk_ref);
-    let candidate_chunk =
-        resolve_file_indirected_candidate_chunk(copy_state, candidate_window.as_ref())?;
+    let candidate_chunk = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("resolve_candidate_chunk_source").entered();
+        resolve_file_indirected_candidate_chunk(copy_state, candidate_window.as_ref())?
+    };
     let raw_chunk_bytes = match candidate_chunk.as_ref() {
         Some(candidate_chunk) => candidate_chunk.raw_chunk_bytes.clone(),
         None => read_verified_chunk_bytes(copy_state, resolved)?,
@@ -349,11 +438,15 @@ fn write_resolved_chunk<W: Write>(
     )?;
 
     let write_len = usize::try_from(remaining.min(u64::try_from(chunk_bytes.len())?))?;
-    copy_state
-        .output
-        .write_all(&chunk_bytes[..write_len])
-        .wrap_err_with(|| format!("Failed to write {}", copy_state.target_label))?;
-    copy_state.push_lz4_dict_bytes(&chunk_bytes[..write_len]);
+    let () = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("write_chunk_bytes").entered();
+        copy_state
+            .output
+            .write_all(&chunk_bytes[..write_len])
+            .wrap_err_with(|| format!("Failed to write {}", copy_state.target_label))?;
+        copy_state.push_lz4_dict_bytes(&chunk_bytes[..write_len]);
+    };
     Ok(remaining - u64::try_from(write_len)?)
 }
 
@@ -367,14 +460,25 @@ fn read_verified_chunk_bytes<W: Write>(
     copy_state: &CopyState<'_, W>,
     resolved: &ResolvedChunkRef,
 ) -> Result<Vec<u8>> {
-    let raw_chunk_bytes = read_bucket_chunk_bytes(
-        copy_state.bucket_data_dir,
-        resolved.bucket_segment_id,
-        resolved.bucket_id,
-        resolved.index_entry.bucket_offset,
-        resolved.index_entry.chunk_size,
-    )?;
-    let checksum = Md5::digest(&raw_chunk_bytes);
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("read_verified_chunk_bytes").entered();
+
+    let raw_chunk_bytes = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("read_bucket_chunk_bytes").entered();
+        read_bucket_chunk_bytes(
+            copy_state.bucket_data_dir,
+            resolved.bucket_segment_id,
+            resolved.bucket_id,
+            resolved.index_entry.bucket_offset,
+            resolved.index_entry.chunk_size,
+        )?
+    };
+    let checksum = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("verify_chunk_checksum").entered();
+        Md5::digest(&raw_chunk_bytes)
+    };
     if checksum.as_slice() != resolved.index_entry.checksum {
         bail!(
             "Chunk checksum mismatch while copying {} from bucket {}/{}",
@@ -707,11 +811,16 @@ fn transform_chunk_bytes<W: Write>(
     raw_chunk_bytes: &[u8],
     candidate_window: Option<&CandidateChunkWindow>,
 ) -> Result<Vec<u8>> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("transform_chunk_bytes").entered();
+
     let raw_matches_candidate = raw_chunk_matches_candidate(resolved, candidate_window);
 
-    if let Some(bytes) =
+    if let Some(bytes) = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("try_resolve_alternate_logical_stream_chunk").entered();
         try_resolve_alternate_logical_stream_chunk(copy_state, resolved, candidate_window)?
-    {
+    } {
         return Ok(bytes);
     }
 
@@ -1147,6 +1256,9 @@ fn try_lz4_transform(
     candidate_window: Option<&CandidateChunkWindow>,
     ext_dict: &[u8],
 ) -> Result<Vec<u8>> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("try_lz4_transform").entered();
+
     let mut expected_sizes = Vec::with_capacity(2);
     if let Some(record) = candidate_window.map(|window| &window.current) {
         expected_sizes.push(record.logical_size);
@@ -1259,19 +1371,26 @@ fn copy_continuation_blocks<W: Write>(
 
         let continuation_offset = continuation.table_offset + continuation.table_prefix_bytes;
         if has_shard_at_offset(file_chunk_index_dir, continuation_offset) {
-            remaining = copy_file_chunk_continuation_block(
-                file_chunk_index_dir,
-                copy_state,
-                remaining,
-                continuation_offset,
-                &mut current_continuation,
-            )?;
+            remaining = {
+                #[cfg(feature = "tracy")]
+                let _span = debug_span!("copy_file_chunk_continuation_block").entered();
+                copy_file_chunk_continuation_block(
+                    file_chunk_index_dir,
+                    copy_state,
+                    remaining,
+                    continuation_offset,
+                    &mut current_continuation,
+                )?
+            };
             continue;
         }
 
         if has_shard_at_offset(copy_state.chunk_index_dir, continuation_offset) {
-            remaining =
-                copy_chunk_index_descriptor_run(copy_state, remaining, continuation_offset)?;
+            remaining = {
+                #[cfg(feature = "tracy")]
+                let _span = debug_span!("copy_chunk_index_descriptor_run").entered();
+                copy_chunk_index_descriptor_run(copy_state, remaining, continuation_offset)?
+            };
             continue;
         }
 
@@ -1293,6 +1412,9 @@ fn copy_file_chunk_continuation_block<W: Write>(
     continuation_offset: u64,
     current_continuation: &mut Option<FileChunkContinuation>,
 ) -> Result<u64> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("copy_file_chunk_continuation_block_entries").entered();
+
     let continuation_encoding =
         detect_continuation_entry_encoding(file_chunk_index_dir, continuation_offset)?;
     let mut entry_offset = continuation_offset;
@@ -1305,11 +1427,15 @@ fn copy_file_chunk_continuation_block<W: Write>(
             entry_offset,
             continuation_encoding,
         )?;
-        let resolved = resolve_aux_chunk_ref(
-            copy_state.chunk_index_dir,
-            copy_state.bucket_data_dir,
-            entry.chunk_ref,
-        )?;
+        let resolved = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("resolve_aux_chunk_ref").entered();
+            resolve_aux_chunk_ref(
+                copy_state.chunk_index_dir,
+                copy_state.bucket_data_dir,
+                entry.chunk_ref,
+            )?
+        };
         remaining = match resolved {
             ChunkRefResolution::Data(resolved) => {
                 write_resolved_chunk(copy_state, remaining, entry.chunk_ref, &resolved)?

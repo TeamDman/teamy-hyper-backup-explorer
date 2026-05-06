@@ -269,6 +269,24 @@ impl BackupArchive {
     ) -> Result<Vec<u8>> {
         crate::hyper::extract::read_virtual_file_bytes_cancellable(self, source, should_cancel)
     }
+
+    /// # Errors
+    ///
+    /// This function will return an error if the provided source entry is not
+    /// a file, extraction fails, or the operation is cancelled.
+    pub fn read_virtual_file_bytes_from_entry_cancellable(
+        &self,
+        source: &VirtualPath,
+        entry: &DirectoryEntry,
+        should_cancel: impl FnMut() -> bool,
+    ) -> Result<Vec<u8>> {
+        crate::hyper::extract::read_virtual_file_bytes_from_entry_cancellable(
+            self,
+            source,
+            entry,
+            should_cancel,
+        )
+    }
 }
 
 impl BackupStatus {

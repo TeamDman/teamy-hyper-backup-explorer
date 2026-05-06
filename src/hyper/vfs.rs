@@ -7,6 +7,8 @@ use eyre::bail;
 use md5::Digest;
 use md5::Md5;
 use std::path::Path;
+#[cfg(feature = "tracy")]
+use tracing::debug_span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryEntry {
@@ -123,15 +125,28 @@ impl DirectoryEntry {
 /// from the backup share metadata databases.
 pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec<DirectoryEntry>> {
     if path.is_root() {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("list_root_shares").entered();
         return list_root_shares(archive.share_root_dir());
     }
+
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("list_directory").entered();
 
     let Some(share_name) = path.share_name() else {
         bail!("Virtual path {} is missing a share name", path.render());
     };
-    let shares = list_root_shares(archive.share_root_dir())?;
-    let share = find_unique_path_match(&shares, share_name, path, |entry| entry.name.as_str())?
-        .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))?;
+    let shares = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("list_directory_root_shares").entered();
+        list_root_shares(archive.share_root_dir())?
+    };
+    let share = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("list_directory_match_share_name").entered();
+        find_unique_path_match(&shares, share_name, path, |entry| entry.name.as_str())?
+            .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))?
+    };
     let share_db_path = archive.share_root_dir().join(&share.name).join("1.db");
     if !share_db_path.is_file() {
         bail!("Share database {} does not exist", share_db_path.display());
@@ -139,24 +154,43 @@ pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec
 
     let mut parent_name_id = share_root_name_id();
     for segment in path.descendants() {
-        let entries = list_share_directory_rows(&share_db_path, &parent_name_id)?;
-        let child =
+        let entries = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("list_directory_load_segment_children").entered();
+            list_share_directory_rows(&share_db_path, &parent_name_id)?
+        };
+        let child = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("list_directory_match_segment").entered();
             find_unique_path_match(&entries, segment, path, |entry| entry.file_name.as_str())?
-                .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))?;
+                .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))?
+        };
 
-        if !is_directory_mode(child.mode) {
-            bail!(
-                "{} is not a directory in {}",
-                child.file_name,
-                path.render()
-            );
+        {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("list_directory_validate_segment_directory").entered();
+            if !is_directory_mode(child.mode) {
+                bail!(
+                    "{} is not a directory in {}",
+                    child.file_name,
+                    path.render()
+                );
+            }
         }
 
         parent_name_id.clone_from(&child.name_id);
     }
 
-    let entries = list_share_directory_rows(&share_db_path, &parent_name_id)?;
-    Ok(entries.into_iter().map(map_share_row).collect())
+    let entries = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("list_directory_load_target_children").entered();
+        list_share_directory_rows(&share_db_path, &parent_name_id)?
+    };
+    {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("list_directory_map_rows").entered();
+        Ok(entries.into_iter().map(map_share_row).collect())
+    }
 }
 
 /// # Errors
@@ -203,6 +237,9 @@ pub fn list_directory_from_entry(
 /// This function will return an error if the requested virtual entry cannot be
 /// resolved from the backup metadata databases.
 pub fn resolve_entry(archive: &BackupArchive, path: &VirtualPath) -> Result<DirectoryEntry> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("resolve_entry").entered();
+
     let Some(parent) = path.parent() else {
         bail!("The virtual root does not resolve to a concrete entry");
     };
@@ -210,10 +247,18 @@ pub fn resolve_entry(archive: &BackupArchive, path: &VirtualPath) -> Result<Dire
         bail!("Missing entry name in virtual path {}", path.render());
     };
 
-    let entries = list_directory(archive, &parent)?;
-    find_unique_path_match(&entries, name, path, |entry| entry.name.as_str())?
-        .cloned()
-        .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))
+    let entries = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("resolve_entry_list_parent_directory").entered();
+        list_directory(archive, &parent)?
+    };
+    {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("resolve_entry_match_name").entered();
+        find_unique_path_match(&entries, name, path, |entry| entry.name.as_str())?
+    }
+    .cloned()
+    .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))
 }
 
 fn find_unique_path_match<'a, T>(

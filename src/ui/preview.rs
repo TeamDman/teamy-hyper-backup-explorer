@@ -414,11 +414,16 @@ pub fn load_preview_result_cancellable(
         return LoadedPreviewResult::Cancelled;
     }
 
-    let bytes = match archive.read_virtual_file_bytes_cancellable(path, || {
-        cancel.is_some_and(PreviewCancellationToken::is_cancelled)
-    }) {
-        Ok(bytes) => Arc::<[u8]>::from(bytes),
-        Err(error) => return LoadedPreviewResult::Error(error.to_string()),
+    let bytes = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("read_preview_file_bytes").entered();
+
+        match archive.read_virtual_file_bytes_from_entry_cancellable(path, entry, || {
+            cancel.is_some_and(PreviewCancellationToken::is_cancelled)
+        }) {
+            Ok(bytes) => Arc::<[u8]>::from(bytes),
+            Err(error) => return LoadedPreviewResult::Error(error.to_string()),
+        }
     };
 
     if cancel.is_some_and(PreviewCancellationToken::is_cancelled) {
@@ -470,9 +475,20 @@ fn decode_image(
     bytes: &[u8],
     max_texture_side: usize,
 ) -> eyre::Result<(egui::ColorImage, [usize; 2])> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("decode_image_to_color_image").entered();
+
     let decoded = decode_dynamic_image(file_name, bytes)?;
-    let rgba = decoded.to_rgba8();
+    let rgba = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("convert_dynamic_image_to_rgba8").entered();
+        decoded.to_rgba8()
+    };
     let image_size = [rgba.width() as usize, rgba.height() as usize];
+
+    #[cfg(feature = "tracy")]
+    let _dimension_span = debug_span!("validate_preview_texture_limits").entered();
+
     if image_size[0] > max_texture_side || image_size[1] > max_texture_side {
         eyre::bail!(
             "Image is too large for the current GPU texture limit: {}x{} exceeds {}",
@@ -489,18 +505,35 @@ fn decode_image(
 }
 
 fn decode_dynamic_image(file_name: &str, bytes: &[u8]) -> eyre::Result<image::DynamicImage> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("decode_dynamic_image").entered();
+
     if file_name
         .rsplit_once('.')
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("cr2"))
     {
-        let preview = extract_cr2_embedded_preview(bytes)
-            .wrap_err("Failed to extract embedded CR2 preview")?;
-        let decoded = image::load_from_memory(preview.jpeg_bytes)
-            .wrap_err("Failed to decode embedded CR2 JPEG preview")?;
+        let preview = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("extract_cr2_embedded_preview").entered();
+            extract_cr2_embedded_preview(bytes)
+                .wrap_err("Failed to extract embedded CR2 preview")?
+        };
+        let decoded = {
+            #[cfg(feature = "tracy")]
+            let _span = debug_span!("decode_cr2_embedded_jpeg").entered();
+            image::load_from_memory(preview.jpeg_bytes)
+                .wrap_err("Failed to decode embedded CR2 JPEG preview")?
+        };
         return Ok(apply_cr2_orientation(decoded, preview.orientation));
     }
 
-    match image::load_from_memory(bytes) {
+    let primary_decode = {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!("decode_image_primary").entered();
+        image::load_from_memory(bytes)
+    };
+
+    match primary_decode {
         Ok(decoded) => Ok(decoded),
         Err(primary_error)
             if file_name.rsplit_once('.').is_some_and(|(_, extension)| {
@@ -530,6 +563,9 @@ fn apply_cr2_orientation(
 }
 
 fn decode_jpeg_with_zune(bytes: &[u8]) -> eyre::Result<DynamicImage> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("decode_jpeg_with_zune").entered();
+
     let options = DecoderOptions::new_cmd().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     let rgba_pixels = decoder
