@@ -32,6 +32,7 @@ pub enum HyperBackupUiPane {
     Indications,
     IndicatedItems,
     ExtractionQueue,
+    PreviewWorkQueue,
     FileTypes,
     Inspector,
 }
@@ -44,6 +45,7 @@ impl HyperBackupUiPane {
             Self::Indications => "Indications",
             Self::IndicatedItems => "Indicated Items",
             Self::ExtractionQueue => "Extraction Queue",
+            Self::PreviewWorkQueue => "Preview Work Queue",
             Self::FileTypes => "File Types",
             Self::Inspector => "Inspector",
         }
@@ -56,6 +58,7 @@ impl HyperBackupUiPane {
             Self::Indications => "indications",
             Self::IndicatedItems => "indicated_items",
             Self::ExtractionQueue => "extraction_queue",
+            Self::PreviewWorkQueue => "preview_work_queue",
             Self::FileTypes => "file_types",
             Self::Inspector => "inspector",
         }
@@ -68,6 +71,7 @@ impl HyperBackupUiPane {
             "indications" => Some(Self::Indications),
             "indicated_items" => Some(Self::IndicatedItems),
             "extraction_queue" => Some(Self::ExtractionQueue),
+            "preview_work_queue" => Some(Self::PreviewWorkQueue),
             "file_types" => Some(Self::FileTypes),
             "inspector" => Some(Self::Inspector),
             _ => None,
@@ -133,6 +137,7 @@ pub struct HyperBackupUiBehavior<'a> {
     preview_concurrent_loading_limit: usize,
     projection: Option<&'a EventProjection>,
     queue_snapshot: Option<&'a DecompressionQueueSnapshot>,
+    preview_work_snapshot: &'a PreviewWorkQueueSnapshot,
     preview_target: Option<&'a PreviewDisplayTarget>,
     warming_preview_paths: &'a BTreeSet<String>,
     cached_preview_paths: &'a BTreeSet<String>,
@@ -155,6 +160,7 @@ impl<'a> HyperBackupUiBehavior<'a> {
         preview_concurrent_loading_limit: usize,
         projection: Option<&'a EventProjection>,
         queue_snapshot: Option<&'a DecompressionQueueSnapshot>,
+        preview_work_snapshot: &'a PreviewWorkQueueSnapshot,
         preview_target: Option<&'a PreviewDisplayTarget>,
         warming_preview_paths: &'a BTreeSet<String>,
         cached_preview_paths: &'a BTreeSet<String>,
@@ -171,6 +177,7 @@ impl<'a> HyperBackupUiBehavior<'a> {
             preview_concurrent_loading_limit,
             projection,
             queue_snapshot,
+            preview_work_snapshot,
             preview_target,
             warming_preview_paths,
             cached_preview_paths,
@@ -234,6 +241,10 @@ pub enum HyperBackupUiAction {
     SetDecompressionConcurrency(usize),
     SetPreviewConcurrentLoadingLimit(usize),
     DequeueDecompression(PathBuf),
+    SelectPreviewWorkItem {
+        path: VirtualPath,
+        entry: DirectoryEntry,
+    },
     StartFileTypeScan,
 }
 
@@ -252,6 +263,36 @@ pub struct DecompressionJobSummarySnapshot {
     pub indication: String,
     pub output_path: PathBuf,
     pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewWorkQueueSnapshot {
+    pub rows: Vec<PreviewWorkQueueRow>,
+    pub max_size: u64,
+    pub running_count: usize,
+    pub pending_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewWorkQueueRow {
+    pub path: VirtualPath,
+    pub entry: DirectoryEntry,
+    pub priority: PreviewWorkPriority,
+    pub state: PreviewWorkState,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PreviewWorkPriority {
+    Visible,
+    Hover,
+    Selection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewWorkState {
+    Pending,
+    Running,
 }
 
 impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
@@ -335,6 +376,9 @@ impl egui_tiles::Behavior<HyperBackupUiPane> for HyperBackupUiBehavior<'_> {
                     self.actions,
                 );
             }
+            HyperBackupUiPane::PreviewWorkQueue => {
+                draw_preview_work_queue_pane(ui, self.preview_work_snapshot, self.actions);
+            }
             HyperBackupUiPane::FileTypes => {
                 draw_file_types_pane(
                     ui,
@@ -396,13 +440,18 @@ pub fn create_default_tree() -> egui_tiles::Tree<HyperBackupUiPane> {
     let indications = tiles.insert_pane(HyperBackupUiPane::Indications);
     let indicated_items = tiles.insert_pane(HyperBackupUiPane::IndicatedItems);
     let extraction_queue = tiles.insert_pane(HyperBackupUiPane::ExtractionQueue);
+    let preview_work_queue = tiles.insert_pane(HyperBackupUiPane::PreviewWorkQueue);
     let file_types = tiles.insert_pane(HyperBackupUiPane::FileTypes);
     let inspector = tiles.insert_pane(HyperBackupUiPane::Inspector);
 
     let preview_column =
         tiles.insert_vertical_tile(vec![preview_workspace, indications, inspector]);
-    let right_column =
-        tiles.insert_vertical_tile(vec![indicated_items, extraction_queue, file_types]);
+    let right_column = tiles.insert_vertical_tile(vec![
+        indicated_items,
+        preview_work_queue,
+        extraction_queue,
+        file_types,
+    ]);
     let root = tiles.insert_horizontal_tile(vec![backup_tree, preview_column, right_column]);
 
     egui_tiles::Tree::new("teamy_hyper_backup_explorer_ui", root, tiles)
@@ -696,6 +745,96 @@ fn draw_extraction_queue_pane(
                 ));
             }
         });
+}
+
+fn draw_preview_work_queue_pane(
+    ui: &mut egui::Ui,
+    snapshot: &PreviewWorkQueueSnapshot,
+    actions: &mut Vec<HyperBackupUiAction>,
+) {
+    ui.monospace(format!(
+        "pending: {}  running: {}",
+        snapshot.pending_count, snapshot.running_count
+    ));
+    ui.separator();
+
+    if snapshot.rows.is_empty() {
+        ui.label("No preview work queued.");
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("preview_work_queue_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for row in &snapshot.rows {
+                let fraction = if snapshot.max_size == 0 || row.size == 0 {
+                    0.0
+                } else {
+                    (u64_to_f32(row.size) / u64_to_f32(snapshot.max_size)).clamp(0.0, 1.0)
+                };
+                let response = draw_preview_work_queue_row(ui, row, fraction);
+                if response.clicked() {
+                    actions.push(HyperBackupUiAction::SelectPreviewWorkItem {
+                        path: row.path.clone(),
+                        entry: row.entry.clone(),
+                    });
+                }
+            }
+        });
+}
+
+fn draw_preview_work_queue_row(
+    ui: &mut egui::Ui,
+    row: &PreviewWorkQueueRow,
+    fraction: f32,
+) -> egui::Response {
+    let row_height = ui.spacing().interact_size.y.max(24.0);
+    let desired_size = egui::vec2(ui.available_width(), row_height);
+    let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    let visuals = ui.style().interact_selectable(&response, false);
+
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 2.0, visuals.bg_fill);
+    }
+
+    let fill_width = rect.width() * fraction;
+    if fill_width > 0.0 {
+        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fill_width, rect.height()));
+        ui.painter().rect_filled(
+            fill_rect,
+            2.0,
+            ui.visuals().selection.bg_fill.gamma_multiply(0.18),
+        );
+    }
+
+    let status = match row.state {
+        PreviewWorkState::Pending => "pending",
+        PreviewWorkState::Running => "running",
+    };
+    let priority = match row.priority {
+        PreviewWorkPriority::Selection => "selection",
+        PreviewWorkPriority::Hover => "hover",
+        PreviewWorkPriority::Visible => "visible",
+    };
+    let text = format!(
+        "{status:>7} {priority:>9} {:>10} {}",
+        humansize::format_size(row.size, humansize::BINARY),
+        row.path.render()
+    );
+    ui.painter().text(
+        rect.left_center() + egui::vec2(6.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::TextStyle::Monospace.resolve(ui.style()),
+        visuals.text_color(),
+    );
+
+    response.on_hover_text("Select and reveal this item in the backup tree.")
+}
+
+fn u64_to_f32(value: u64) -> f32 {
+    value.to_string().parse::<f32>().unwrap_or(f32::MAX)
 }
 
 fn draw_indicated_items_pane(

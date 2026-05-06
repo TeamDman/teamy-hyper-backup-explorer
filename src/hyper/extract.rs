@@ -431,16 +431,14 @@ impl<W: Write> CopyState<'_, W> {
                 .saturating_sub(u64::from(candidate_window.current.logical_size));
         }
 
-        self.candidate_manifest
-            .as_ref()
-            .map_or(0, |manifest| {
-                manifest
-                    .records
-                    .iter()
-                    .take(candidate_window.record_index)
-                    .map(|record| u64::from(record.logical_size))
-                    .sum()
-            })
+        self.candidate_manifest.as_ref().map_or(0, |manifest| {
+            manifest
+                .records
+                .iter()
+                .take(candidate_window.record_index)
+                .map(|record| u64::from(record.logical_size))
+                .sum()
+        })
     }
 }
 
@@ -966,9 +964,13 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
         let Some(candidate_window) = candidate_window else {
             return Ok(None);
         };
-        if copy_state.candidate_manifest.as_ref().is_some_and(|manifest| {
-            manifest.source == CandidateChunkManifestSource::FileIndirection
-        }) {
+        if copy_state
+            .candidate_manifest
+            .as_ref()
+            .is_some_and(|manifest| {
+                manifest.source == CandidateChunkManifestSource::FileIndirection
+            })
+        {
             return Ok(None);
         }
         if !chunk_might_use_alternate_logical_stream(resolved, Some(candidate_window)) {
@@ -1010,8 +1012,7 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
             logical_offset,
             candidate_window,
         )?
-    })
-    else {
+    }) else {
         return Ok(None);
     };
     let Some(bytes) = ({
@@ -1024,8 +1025,7 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
             candidate_window,
             &plan,
         )?
-    })
-    else {
+    }) else {
         return Ok(None);
     };
     copy_state.alternate_stream_plan = Some(plan);
@@ -1148,9 +1148,12 @@ fn build_alternate_stream_plan(
                 .get(&index_file_index)
                 .expect("alternate stream index bytes should have just been cached")
         };
-        if let Some(offset) = find_first_matching_alternate_record_offset(&index_bytes, candidate_window) {
+        if let Some(offset) =
+            find_first_matching_alternate_record_offset(&index_bytes, candidate_window)
+        {
             let record = parse_pool_index_record(&index_bytes[offset..offset + 32])?;
-            let Some(stream_base_offset) = u64::from(record.bucket_offset).checked_sub(logical_offset)
+            let Some(stream_base_offset) =
+                u64::from(record.bucket_offset).checked_sub(logical_offset)
             else {
                 continue;
             };
@@ -1177,7 +1180,8 @@ fn collect_pool_index_files(pool_root: &Path) -> Result<Vec<AlternateStreamIndex
             if file_type.is_dir() {
                 pending.push(path);
             } else if path.extension() == Some(OsStr::new("index")) {
-                let (bucket_segment_id, bucket_id) = parse_pool_index_file_identity(pool_root, &path)?;
+                let (bucket_segment_id, bucket_id) =
+                    parse_pool_index_file_identity(pool_root, &path)?;
                 files.push(AlternateStreamIndexFile {
                     path,
                     bucket_segment_id,
@@ -1604,6 +1608,7 @@ fn resolve_destination_path(
 
 #[cfg(test)]
 mod tests {
+    use super::AlternateStreamIndexCache;
     use super::CandidateChunkWindow;
     use super::CopyState;
     use super::VendorPreparedChunkHint;
@@ -1648,6 +1653,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -1729,6 +1735,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -1796,6 +1803,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -1852,6 +1860,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -1910,6 +1919,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -1979,6 +1989,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -2052,6 +2063,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: dict.clone(),
             output: &mut output,
@@ -2132,6 +2144,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -2189,6 +2202,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -2273,6 +2287,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -2438,6 +2453,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -2550,6 +2566,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -2662,6 +2679,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -2774,6 +2792,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -2841,6 +2860,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -2983,6 +3003,7 @@ mod tests {
             next_candidate_record_index: 0,
             next_candidate_logical_offset: 0,
             alternate_stream_plan: None,
+            alternate_stream_index: AlternateStreamIndexCache::default(),
             descriptor_recovery_plan: None,
             lz4_dict: Vec::new(),
             output: &mut output,
@@ -3065,4 +3086,3 @@ mod tests {
         );
     }
 }
-

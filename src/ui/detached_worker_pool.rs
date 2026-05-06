@@ -75,9 +75,7 @@ fn spawn_detached_worker(
         0
     }
 
-    let start = Box::new(ThreadStart {
-        receiver,
-    });
+    let start = Box::new(ThreadStart { receiver });
     let parameter = Box::into_raw(start).cast::<core::ffi::c_void>();
     let handle = unsafe {
         CreateThread(

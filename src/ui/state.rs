@@ -538,6 +538,31 @@ impl BackupTreeState {
         self.toggle_expanded_with(path, |path| archive.list_directory(path));
     }
 
+    pub fn expand_loaded_ancestors(&mut self, archive: &BackupArchive, path: &VirtualPath) {
+        self.expand_loaded_ancestors_with(path, |path| archive.list_directory(path));
+    }
+
+    pub fn expand_loaded_ancestors_with(
+        &mut self,
+        path: &VirtualPath,
+        mut loader: impl FnMut(&VirtualPath) -> eyre::Result<Vec<DirectoryEntry>>,
+    ) {
+        let mut ancestors = Vec::new();
+        let mut cursor = path.parent();
+        while let Some(parent) = cursor {
+            ancestors.push(parent.clone());
+            cursor = parent.parent();
+        }
+        ancestors.reverse();
+
+        for ancestor in ancestors {
+            self.ensure_loaded_with(&ancestor, |path| loader(path));
+            if ancestor.render() != "/" {
+                self.expanded_paths.insert(ancestor.render());
+            }
+        }
+    }
+
     pub fn toggle_expanded_with(
         &mut self,
         path: &VirtualPath,
@@ -1140,7 +1165,10 @@ mod tests {
             .into_iter()
             .map(|entry| entry.path().render())
             .collect::<Vec<_>>();
-        assert_eq!(visible_paths, ["/photos", "/photos/trip", "/photos/trip/pic.jpg"]);
+        assert_eq!(
+            visible_paths,
+            ["/photos", "/photos/trip", "/photos/trip/pic.jpg"]
+        );
     }
 
     #[test]
