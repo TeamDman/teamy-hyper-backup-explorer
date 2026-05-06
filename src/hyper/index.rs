@@ -249,9 +249,12 @@ fn read_bucket_index_entry_with_layout(
     })
 }
 
-#[expect(
-    dead_code,
-    reason = "layout D trailer CRC behavior is still covered by tests"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "layout D trailer CRC behavior is still covered by tests"
+    )
 )]
 fn layout_d_record_trailer_crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;

@@ -192,6 +192,13 @@ impl PreviewCache {
         not(test),
         expect(dead_code, reason = "preview cache helper is exercised by tests")
     )]
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "preview cache helper remains unused outside focused tests"
+        )
+    )]
     pub fn load_preview_for_entry(
         &mut self,
         ctx: &egui::Context,
@@ -360,6 +367,13 @@ impl PreviewCache {
     expect(
         dead_code,
         reason = "non-cancellable preview helper is exercised by tests"
+    )
+)]
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "non-cancellable preview helper remains unused outside focused tests"
     )
 )]
 pub fn load_preview_result(

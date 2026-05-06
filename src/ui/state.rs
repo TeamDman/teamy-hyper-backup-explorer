@@ -443,7 +443,10 @@ impl BackupTreeState {
         self.pending_selection = None;
     }
 
-    #[expect(dead_code, reason = "selection restore probe is exercised in tests")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "selection restore probe is exercised in tests")
+    )]
     pub fn try_restore_selection_path(&mut self, path: &VirtualPath) -> bool {
         let Some(name) = path.file_name() else {
             return false;
@@ -602,6 +605,13 @@ impl BackupTreeState {
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "synchronous restore helper remains for tests")
+    )]
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "synchronous restore helper remains unused outside focused tests"
+        )
     )]
     pub fn restore_persisted_view(
         &mut self,
