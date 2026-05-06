@@ -50,11 +50,7 @@ pub struct AnnicurationProjectConfig {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct AnnicurationProjectUiState {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub backup_tree_expanded_paths: Vec<String>,
     pub backup_tree_scroll_offset_px: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup_tree_selected_path: Option<String>,
     pub panel_layout: Option<AnnicurationPanelLayoutNode>,
 }
 

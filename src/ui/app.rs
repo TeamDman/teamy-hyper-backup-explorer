@@ -1272,7 +1272,7 @@ impl HyperBackupUiApp {
             .projection()
             .tree_view_state(BACKUP_TREE_VIEW_ID)
             .map(|state| state.expanded_paths().iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_else(|| project.config().ui_state.backup_tree_expanded_paths.clone());
+            .unwrap_or_default();
         let selected_paths = if let Some(selection) = project.projection().latest_tree_selection() {
             self.last_selection_view = TreeViewId::from_event_view_id(selection.view_id())
                 .unwrap_or(TreeViewId::BackupTree);
@@ -1282,14 +1282,7 @@ impl HyperBackupUiApp {
                 .filter_map(|path| VirtualPath::default().resolve(path).ok())
                 .collect::<Vec<_>>()
         } else {
-            project
-                .config()
-                .ui_state
-                .backup_tree_selected_path
-                .as_deref()
-                .and_then(|path| VirtualPath::default().resolve(path).ok())
-                .into_iter()
-                .collect::<Vec<_>>()
+            Vec::new()
         };
         let restore_paths = persisted_tree_restore_paths(&expanded_paths, &selected_paths);
         let scroll_offset_y = project.config().ui_state.backup_tree_scroll_offset_px as f32;
