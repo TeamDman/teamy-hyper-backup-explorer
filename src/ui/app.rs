@@ -2186,7 +2186,14 @@ impl TreeViewId {
 #[cfg(test)]
 mod tests {
     use super::persisted_tree_restore_paths;
+    use super::PreviewCancellationToken;
+    use super::PreviewJobHandle;
+    use super::PreviewJobPriority;
+    use super::PreviewJobRequest;
+    use super::PreviewJobState;
+    use super::PreviewLoadState;
     use crate::hyper::VirtualPath;
+    use crate::hyper::{DirectoryEntry, EntryKind};
 
     #[test]
     fn persisted_tree_restore_paths_does_not_reexpand_selection_ancestors() {
@@ -2209,6 +2216,37 @@ mod tests {
             persisted_tree_restore_paths(&["/photos".to_string()], &[selected]);
 
         assert_eq!(restore_paths, ["/photos"]);
+    }
+
+    #[test]
+    fn warming_paths_keeps_hover_promoted_jobs_visible_as_queued() {
+        let path = VirtualPath::default()
+            .resolve("/photos/trip/pic.jpg")
+            .expect("path should resolve");
+        let rendered = path.render();
+        let mut preview_load = PreviewLoadState::default();
+        preview_load.jobs.insert(
+            rendered.clone(),
+            PreviewJobHandle {
+                request: PreviewJobRequest {
+                    path,
+                    entry: DirectoryEntry {
+                        name: "pic.jpg".to_string(),
+                        kind: EntryKind::File,
+                        size: 0,
+                        off_virtual_file: None,
+                        name_id: None,
+                    },
+                    priority: PreviewJobPriority::Hover,
+                },
+                state: PreviewJobState::Pending,
+                cancel: PreviewCancellationToken::new(),
+            },
+        );
+
+        let warming = preview_load.warming_paths();
+
+        assert_eq!(warming, [rendered].into_iter().collect());
     }
 }
 
@@ -2529,10 +2567,7 @@ impl PreviewLoadState {
     fn warming_paths(&self) -> BTreeSet<String> {
         self.jobs
             .iter()
-            .filter(|(_, handle)| {
-                handle.request.priority == PreviewJobPriority::Visible
-                    && !handle.cancel.is_cancelled()
-            })
+            .filter(|(_, handle)| !handle.cancel.is_cancelled())
             .map(|(path, _)| path.clone())
             .collect()
     }
