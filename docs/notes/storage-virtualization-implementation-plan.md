@@ -279,3 +279,48 @@ Start with the archive-owned storage skeleton:
 - replace the first direct `std::fs::metadata`, `std::fs::read_dir`, and path boolean checks in `src/hyper/archive.rs` and `src/hyper/vfs.rs`
 - add the initial storage Tracey spec wiring
 - rerun `storage-migration-check.ps1` and `tracey query status` after the slice lands
+
+## Implementation Update 2026-05-07
+
+The storage virtualization migration itself is now functionally complete in the `src/hyper` implementation surface.
+
+Completed work:
+
+- `BackupArchive` now owns shared `BackupStorage` state.
+- Backup-root validation, metadata reads, directory enumeration, shard reads, bucket reads, and extraction-time reads have been routed through storage.
+- Small SQLite access now opens from storage-owned bytes.
+- Large SQLite access now opens through a read-only storage-backed SQLite VFS instead of passing real backup-root paths into SQLite.
+- Non-empty SQLite `-wal` files now hard-fail instead of allowing SQLite to create or mutate sidecars.
+- `storage-migration-check.ps1` has been refined and currently reports zero direct backup-root I/O findings in `src/hyper`.
+- Focused SQLite migration tests pass and the crate builds successfully.
+
+Intentionally unfulfilled requirement:
+
+- The plan originally called for large files to be served from cached ranges or slices. The current implementation does not yet implement partial chunk or range caching beyond direct range reads backed by whole-file caching for smaller files. This requirement remains intentionally unfulfilled and should stay visible until a real partial-fetching strategy exists.
+
+What this implementation does not claim to have finished:
+
+- It does not yet provide full storage metrics for validate or profiling runs.
+- It does not yet coalesce duplicate in-flight misses.
+- It does not yet include dedicated Tracey spec wiring for the storage surface.
+- It does not yet guarantee Tracy span coverage at every storage layer boundary.
+
+Profiling and tracing follow-up required:
+
+- The storage layer should gain Tracy spans at every level of the read path so profiling can isolate archive open, metadata fetches, whole-file reads, direct range reads, SQLite open decisions, SQLite VFS reads, and cache-hit or cache-miss behavior.
+- Existing Tracy coverage is currently uneven: some SQLite query paths are instrumented, but the storage layer itself is not yet comprehensively spanned.
+
+Metrics direction for the next phase:
+
+- The most important storage metric is cache hits, not just misses.
+- In this middleware design, a cache hit is a signal that higher-level code asked storage for bytes it should likely still have been holding.
+- Repeated cache hits for the same file therefore indicate potentially uncomfortable read-pattern regressions, such as re-reading the same file shortly after a previous read instead of retaining the bytes in the caller.
+- When the `tracy` feature is enabled, storage should be extended to record caller identity for cache hits and maintain a deduplicated per-file caller summary.
+- Once a file crosses an `n`th-hit threshold, the implementation should emit a deduplicated caller report ordered by descending call count so validate and profiling runs can identify the hottest accidental reread sites quickly.
+
+Recommended next work after the migration:
+
+- Add dedicated `docs/spec/product/storage.md` coverage and register it in `.config/tracey/config.styx`.
+- Add end-to-end Tracy spans to `src/hyper/storage.rs` and the storage-backed SQLite VFS path.
+- Add storage hit-focused metrics and caller aggregation behind the `tracy` feature.
+- Decide whether `storage-migration-check.ps1` should be wired into `check-all.ps1` as warning-only or failing enforcement.

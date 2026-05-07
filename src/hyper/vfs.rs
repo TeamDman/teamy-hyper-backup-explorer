@@ -1,11 +1,9 @@
 use crate::hyper::archive::BackupArchive;
 use crate::hyper::sqlite::ShareDirectoryEntryRow;
-use eyre::Context;
 use eyre::Result;
 use eyre::bail;
 use md5::Digest;
 use md5::Md5;
-use std::path::Path;
 #[cfg(feature = "tracy")]
 use tracing::debug_span;
 
@@ -126,7 +124,7 @@ pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec
     if path.is_root() {
         #[cfg(feature = "tracy")]
         let _span = debug_span!("list_root_shares").entered();
-        return list_root_shares(archive.share_root_dir());
+        return list_root_shares(archive);
     }
 
     #[cfg(feature = "tracy")]
@@ -138,7 +136,7 @@ pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec
     let shares = {
         #[cfg(feature = "tracy")]
         let _span = debug_span!("list_directory_root_shares").entered();
-        list_root_shares(archive.share_root_dir())?
+        list_root_shares(archive)?
     };
     let share = {
         #[cfg(feature = "tracy")]
@@ -147,7 +145,7 @@ pub fn list_directory(archive: &BackupArchive, path: &VirtualPath) -> Result<Vec
             .ok_or_else(|| eyre::eyre!("Virtual path {} does not exist", path.render()))?
     };
     let share_db_path = archive.share_root_dir().join(&share.name).join("1.db");
-    if !share_db_path.is_file() {
+    if !archive.storage().is_file(&share_db_path)? {
         bail!("Share database {} does not exist", share_db_path.display());
     }
 
@@ -203,7 +201,7 @@ pub fn list_directory_from_entry(
     entry: &DirectoryEntry,
 ) -> Result<Vec<DirectoryEntry>> {
     if path.is_root() {
-        return list_root_shares(archive.share_root_dir());
+        return list_root_shares(archive);
     }
 
     if entry.kind != EntryKind::Directory {
@@ -223,7 +221,7 @@ pub fn list_directory_from_entry(
     };
 
     let share_db_path = archive.share_root_dir().join(share_name).join("1.db");
-    if !share_db_path.is_file() {
+    if !archive.storage().is_file(&share_db_path)? {
         bail!("Share database {} does not exist", share_db_path.display());
     }
 
@@ -288,22 +286,23 @@ fn find_unique_path_match<'a, T>(
     Ok(Some(first_match))
 }
 
-fn list_root_shares(share_root_dir: &Path) -> Result<Vec<DirectoryEntry>> {
-    let mut shares = std::fs::read_dir(share_root_dir)
-        .wrap_err_with(|| format!("Failed to enumerate {}", share_root_dir.display()))?
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir() && path.join("1.db").is_file())
-        .filter_map(|path| {
-            path.file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .map(|name| DirectoryEntry {
-                    name: name.to_string(),
+fn list_root_shares(archive: &BackupArchive) -> Result<Vec<DirectoryEntry>> {
+    let mut shares = archive
+        .storage()
+        .read_dir(archive.share_root_dir())?
+        .into_iter()
+        .filter(|entry| entry.metadata().is_dir())
+        .filter_map(|entry| {
+            let share_db_path = entry.path().join("1.db");
+            archive.storage().is_file(&share_db_path).ok().and_then(|is_file| {
+                is_file.then(|| DirectoryEntry {
+                    name: entry.file_name().to_string(),
                     kind: EntryKind::Directory,
                     size: 0,
                     off_virtual_file: None,
                     name_id: None,
                 })
+            })
         })
         .collect::<Vec<_>>();
     shares.sort_by_cached_key(|entry| entry.name.to_ascii_lowercase());

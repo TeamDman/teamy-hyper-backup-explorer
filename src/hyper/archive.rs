@@ -6,6 +6,7 @@ use crate::hyper::sqlite::FileInfoDatabaseSummary;
 use crate::hyper::sqlite::ShareDirectoryEntryRow;
 use crate::hyper::sqlite::ShareDirectoryQueryCache;
 use crate::hyper::sqlite::summarize_file_info_db;
+use crate::hyper::storage::BackupStorage;
 use crate::hyper::vfs::DirectoryEntry;
 use crate::hyper::vfs::VirtualPath;
 use crate::hyper::vfs::resolve_entry;
@@ -14,12 +15,14 @@ use eyre::Result;
 use eyre::bail;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::info_span;
 
 #[derive(Debug, Clone)]
 pub struct BackupArchive {
     bkpi_path: PathBuf,
     backup_root: PathBuf,
+    storage: Arc<BackupStorage>,
     share_root_dir: PathBuf,
     index_ver_path: PathBuf,
     target_ver_path: PathBuf,
@@ -86,8 +89,6 @@ impl BackupArchive {
             bail!("Expected a .bkpi file, got {}", bkpi_path.display());
         }
 
-        ensure_file(&bkpi_path, "bkpi entrypoint")?;
-
         let Some(backup_root) = bkpi_path.parent().map(Path::to_path_buf) else {
             bail!(
                 "Backup path {} has no parent directory",
@@ -95,12 +96,17 @@ impl BackupArchive {
             );
         };
 
+        let storage = Arc::new(BackupStorage::open(&backup_root)?);
+        let backup_root = storage.backup_root().to_path_buf();
+
+        ensure_file(storage.as_ref(), &bkpi_path, "bkpi entrypoint")?;
+
         let config_dir = backup_root.join("Config");
         let guard_dir = backup_root.join("Guard");
         let share_root_dir = config_dir.join("@Share");
-        ensure_dir(&config_dir, "Config directory")?;
-        ensure_dir(&guard_dir, "Guard directory")?;
-        ensure_dir(&share_root_dir, "Config/@Share directory")?;
+        ensure_dir(storage.as_ref(), &config_dir, "Config directory")?;
+        ensure_dir(storage.as_ref(), &guard_dir, "Guard directory")?;
+        ensure_dir(storage.as_ref(), &share_root_dir, "Config/@Share directory")?;
 
         let index_ver_path = config_dir.join("index_ver.json");
         let target_ver_path = config_dir.join("target_ver.json");
@@ -109,28 +115,28 @@ impl BackupArchive {
         let local_file_db_path = guard_dir.join("local_file.db");
         let virtual_file_index_dir = config_dir.join("virtual_file.index");
 
-        ensure_file(&index_ver_path, "Config/index_ver.json")?;
-        ensure_file(&target_ver_path, "Config/target_ver.json")?;
-        ensure_file(&guard_config_path, "Guard/config.json")?;
-        ensure_file(&local_bucket_db_path, "Guard/local_bucket.db")?;
-        ensure_file(&local_file_db_path, "Guard/local_file.db")?;
-        ensure_dir(&virtual_file_index_dir, "Config/virtual_file.index")?;
+        ensure_file(storage.as_ref(), &index_ver_path, "Config/index_ver.json")?;
+        ensure_file(storage.as_ref(), &target_ver_path, "Config/target_ver.json")?;
+        ensure_file(storage.as_ref(), &guard_config_path, "Guard/config.json")?;
+        ensure_file(storage.as_ref(), &local_bucket_db_path, "Guard/local_bucket.db")?;
+        ensure_file(storage.as_ref(), &local_file_db_path, "Guard/local_file.db")?;
+        ensure_dir(storage.as_ref(), &virtual_file_index_dir, "Config/virtual_file.index")?;
 
-        let mut file_chunk_index_dirs = std::fs::read_dir(&config_dir)
-            .wrap_err_with(|| format!("Failed to enumerate {}", config_dir.display()))?
-            .filter_map(std::result::Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_dir()
-                    && path
+        let mut file_chunk_index_dirs = storage
+            .read_dir(&config_dir)?
+            .into_iter()
+            .filter(|entry| {
+                entry.metadata().is_dir()
+                    && Path::new(entry.file_name())
                         .extension()
                         .and_then(std::ffi::OsStr::to_str)
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("index"))
-                    && path
+                    && Path::new(entry.file_name())
                         .file_stem()
                         .and_then(std::ffi::OsStr::to_str)
                         .is_some_and(|stem| stem.starts_with("file_chunk"))
             })
+            .map(|entry| entry.path().to_path_buf())
             .collect::<Vec<_>>();
         file_chunk_index_dirs.sort();
 
@@ -144,6 +150,7 @@ impl BackupArchive {
         Ok(Self {
             bkpi_path,
             backup_root,
+            storage,
             share_root_dir,
             index_ver_path,
             target_ver_path,
@@ -164,6 +171,11 @@ impl BackupArchive {
     #[must_use]
     pub fn backup_root(&self) -> &Path {
         &self.backup_root
+    }
+
+    #[must_use]
+    pub(crate) fn storage(&self) -> &BackupStorage {
+        self.storage.as_ref()
     }
 
     #[must_use]
@@ -200,7 +212,8 @@ impl BackupArchive {
         path: &Path,
         parent_name_id: &[u8],
     ) -> Result<Vec<ShareDirectoryEntryRow>> {
-        self.share_directory_cache.list_rows(path, parent_name_id)
+        self.share_directory_cache
+            .list_rows(self.storage(), path, parent_name_id)
     }
 
     #[must_use]
@@ -226,18 +239,18 @@ impl BackupArchive {
         let file_chunk_indexes = self
             .file_chunk_index_dirs
             .iter()
-            .map(|path| summarize_index_directory(path))
+            .map(|path| summarize_index_directory(self.storage(), path))
             .collect::<Result<Vec<_>>>()?;
 
         Ok(BackupStatus {
             bkpi_path: self.bkpi_path.clone(),
             backup_root: self.backup_root.clone(),
-            index_version: read_backup_version(&self.index_ver_path)?,
-            target_version: read_backup_version(&self.target_ver_path)?,
-            guard_config: read_guard_config(&self.guard_config_path)?,
-            local_bucket_db: summarize_file_info_db(&self.local_bucket_db_path)?,
-            local_file_db: summarize_file_info_db(&self.local_file_db_path)?,
-            virtual_file_index: summarize_index_directory(&self.virtual_file_index_dir)?,
+            index_version: read_backup_version(self.storage(), &self.index_ver_path)?,
+            target_version: read_backup_version(self.storage(), &self.target_ver_path)?,
+            guard_config: read_guard_config(self.storage(), &self.guard_config_path)?,
+            local_bucket_db: summarize_file_info_db(self.storage(), &self.local_bucket_db_path)?,
+            local_file_db: summarize_file_info_db(self.storage(), &self.local_file_db_path)?,
+            virtual_file_index: summarize_index_directory(self.storage(), &self.virtual_file_index_dir)?,
             file_chunk_indexes,
         })
     }
@@ -366,8 +379,9 @@ impl BackupStatus {
     }
 }
 
-fn ensure_file(path: &Path, label: &str) -> Result<()> {
-    let metadata = std::fs::metadata(path)
+fn ensure_file(storage: &BackupStorage, path: &Path, label: &str) -> Result<()> {
+    let metadata = storage
+        .metadata(path)
         .wrap_err_with(|| format!("Failed to stat {} at {}", label, path.display()))?;
     if !metadata.is_file() {
         bail!("Expected {} to be a file at {}", label, path.display());
@@ -375,8 +389,9 @@ fn ensure_file(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn ensure_dir(path: &Path, label: &str) -> Result<()> {
-    let metadata = std::fs::metadata(path)
+fn ensure_dir(storage: &BackupStorage, path: &Path, label: &str) -> Result<()> {
+    let metadata = storage
+        .metadata(path)
         .wrap_err_with(|| format!("Failed to stat {} at {}", label, path.display()))?;
     if !metadata.is_dir() {
         bail!("Expected {} to be a directory at {}", label, path.display());
@@ -384,7 +399,7 @@ fn ensure_dir(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn summarize_index_directory(path: &Path) -> Result<IndexDirectoryStatus> {
+fn summarize_index_directory(storage: &BackupStorage, path: &Path) -> Result<IndexDirectoryStatus> {
     let name = path
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
@@ -393,14 +408,8 @@ fn summarize_index_directory(path: &Path) -> Result<IndexDirectoryStatus> {
     let mut shard_count = 0_u64;
     let mut total_size_bytes = 0_u64;
 
-    for entry in std::fs::read_dir(path)
-        .wrap_err_with(|| format!("Failed to enumerate {}", path.display()))?
-    {
-        let entry =
-            entry.wrap_err_with(|| format!("Failed to read entry in {}", path.display()))?;
-        let metadata = entry
-            .metadata()
-            .wrap_err_with(|| format!("Failed to stat {}", entry.path().display()))?;
+    for entry in storage.read_dir(path)? {
+        let metadata = entry.metadata();
         if metadata.is_file() {
             shard_count += 1;
             total_size_bytes += metadata.len();

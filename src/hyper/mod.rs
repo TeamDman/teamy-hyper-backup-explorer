@@ -4,6 +4,7 @@ pub mod index;
 pub mod metadata;
 pub mod session;
 pub mod sqlite;
+pub mod storage;
 pub mod vfs;
 
 pub use archive::BackupArchive;
@@ -20,6 +21,7 @@ pub use metadata::GuardConfigSnapshot;
 pub use session::Session;
 pub use session::SessionResponse;
 pub use sqlite::FileInfoDatabaseSummary;
+pub use storage::BackupStorage;
 pub use vfs::DirectoryEntry;
 pub use vfs::EntryKind;
 pub use vfs::VirtualPath;

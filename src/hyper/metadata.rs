@@ -3,6 +3,7 @@ use eyre::Result;
 use facet::Facet;
 use std::fmt;
 use std::path::Path;
+use crate::hyper::storage::BackupStorage;
 
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct BackupVersion {
@@ -33,8 +34,9 @@ pub struct GuardConfigSnapshot {
 ///
 /// This function will return an error if the version file cannot be read or
 /// if its JSON content does not match the expected version shape.
-pub fn read_backup_version(path: &Path) -> Result<BackupVersion> {
-    let text = std::fs::read_to_string(path)
+pub fn read_backup_version(storage: &BackupStorage, path: &Path) -> Result<BackupVersion> {
+    let text = storage
+        .read_to_string(path)
         .wrap_err_with(|| format!("Failed to read {}", path.display()))?;
     facet_json::from_str(&text)
         .wrap_err_with(|| format!("Failed to parse version json at {}", path.display()))
@@ -44,8 +46,9 @@ pub fn read_backup_version(path: &Path) -> Result<BackupVersion> {
 ///
 /// This function will return an error if the guard config file cannot be read
 /// or if its JSON content does not match the expected snapshot shape.
-pub fn read_guard_config(path: &Path) -> Result<GuardConfigSnapshot> {
-    let text = std::fs::read_to_string(path)
+pub fn read_guard_config(storage: &BackupStorage, path: &Path) -> Result<GuardConfigSnapshot> {
+    let text = storage
+        .read_to_string(path)
         .wrap_err_with(|| format!("Failed to read {}", path.display()))?;
     facet_json::from_str(&text)
         .wrap_err_with(|| format!("Failed to parse guard config at {}", path.display()))

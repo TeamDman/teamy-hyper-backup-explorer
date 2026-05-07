@@ -10,6 +10,7 @@ use crate::hyper::index::read_file_chunk_record;
 use crate::hyper::index::read_virtual_file_record;
 use crate::hyper::index::resolve_aux_chunk_ref;
 use crate::hyper::index::resolve_chunk_ref_cancellable;
+use crate::hyper::storage::BackupStorage;
 use crate::hyper::sqlite::CandidateChunkManifest;
 use crate::hyper::sqlite::CandidateChunkManifestSource;
 use crate::hyper::sqlite::CandidateChunkRecord;
@@ -190,7 +191,7 @@ fn write_virtual_file_to_writer<W: Write>(
         let virtual_record = {
             #[cfg(feature = "tracy")]
             let _span = debug_span!("read_virtual_file_record").entered();
-            read_virtual_file_record(archive.virtual_file_index_dir_path(), off_virtual_file)?
+            read_virtual_file_record(archive.storage(), archive.virtual_file_index_dir_path(), off_virtual_file)?
         };
         let file_chunk_index_dir =
             archive.file_chunk_index_dir_for_id(virtual_record.file_chunk_index_id)?;
@@ -198,6 +199,7 @@ fn write_virtual_file_to_writer<W: Write>(
             #[cfg(feature = "tracy")]
             let _span = debug_span!("read_file_chunk_record").entered();
             read_file_chunk_record(
+                archive.storage(),
                 file_chunk_index_dir,
                 u64::from(virtual_record.file_chunk_offset),
             )?
@@ -214,8 +216,11 @@ fn write_virtual_file_to_writer<W: Write>(
         let candidate_manifest = if let Some(name_id) = entry.name_id.as_deref() {
             #[cfg(feature = "tracy")]
             let _span = debug_span!("load_candidate_chunk_manifest").entered();
-            let manifest =
-                load_candidate_chunk_manifest(&archive.candidate_chunk_db_path(), name_id)?;
+            let manifest = load_candidate_chunk_manifest(
+                archive.storage(),
+                &archive.candidate_chunk_db_path(),
+                name_id,
+            )?;
             debug!(
                 source = %source.render(),
                 name_id,
@@ -247,6 +252,7 @@ fn write_virtual_file_to_writer<W: Write>(
         #[cfg(feature = "tracy")]
         let _span = debug_span!("initialize_virtual_file_copy_state").entered();
         CopyState {
+            storage: archive.storage(),
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source,
@@ -322,6 +328,7 @@ fn copy_primary_chunk_refs<W: Write>(
             #[cfg(feature = "tracy")]
             let _span = debug_span!("resolve_chunk_ref").entered();
             match resolve_chunk_ref_cancellable(
+                copy_state.storage,
                 copy_state.chunk_index_dir,
                 copy_state.bucket_data_dir,
                 chunk_ref,
@@ -382,6 +389,7 @@ fn copy_primary_chunk_refs<W: Write>(
 }
 
 struct CopyState<'a, W: Write> {
+    storage: &'a BackupStorage,
     chunk_index_dir: &'a Path,
     bucket_data_dir: &'a Path,
     source: &'a VirtualPath,
@@ -568,6 +576,7 @@ fn read_verified_chunk_bytes<W: Write>(
         #[cfg(feature = "tracy")]
         let _span = debug_span!("read_bucket_chunk_bytes").entered();
         read_bucket_chunk_bytes(
+            copy_state.storage,
             copy_state.bucket_data_dir,
             resolved.bucket_segment_id,
             resolved.bucket_id,
@@ -610,6 +619,7 @@ fn resolve_file_indirected_candidate_chunk<W: Write>(
     }
 
     let resolved = match resolve_chunk_ref_cancellable(
+        copy_state.storage,
         copy_state.chunk_index_dir,
         copy_state.bucket_data_dir,
         candidate_window.current.chunk_ref,
@@ -791,6 +801,7 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
     let manifest = manifest.clone();
     let logical_offset = copy_state.candidate_logical_prefix_len(candidate_window);
     if let Some(bytes) = read_vendor_prepared_logical_stream_chunk(
+        copy_state.storage,
         copy_state.bucket_data_dir,
         resolved,
         logical_offset,
@@ -805,6 +816,7 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
             #[cfg(feature = "tracy")]
             let _span = debug_span!("alternate_logical_stream_read_cached_plan").entered();
             read_alternate_stream_chunk_bytes(
+                copy_state.storage,
                 copy_state.bucket_data_dir,
                 &manifest,
                 logical_offset,
@@ -835,6 +847,7 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
 }
 
 fn read_vendor_prepared_logical_stream_chunk(
+    storage: &BackupStorage,
     bucket_data_dir: &Path,
     resolved: &ResolvedChunkRef,
     logical_offset: u64,
@@ -864,7 +877,7 @@ fn read_vendor_prepared_logical_stream_chunk(
     let bucket_path = bucket_data_dir
         .join(resolved.bucket_segment_id.to_string())
         .join(format!("{}.bucket", resolved.bucket_id));
-    let Ok(metadata) = std::fs::metadata(&bucket_path) else {
+    let Ok(Some(metadata)) = storage.try_metadata(&bucket_path) else {
         return Ok(None);
     };
     if bucket_end > metadata.len() {
@@ -872,6 +885,7 @@ fn read_vendor_prepared_logical_stream_chunk(
     }
 
     let bytes = read_bucket_chunk_bytes(
+        storage,
         bucket_data_dir,
         resolved.bucket_segment_id,
         resolved.bucket_id,
@@ -887,6 +901,7 @@ fn read_vendor_prepared_logical_stream_chunk(
 }
 
 fn read_alternate_stream_chunk_bytes(
+    storage: &BackupStorage,
     bucket_data_dir: &Path,
     _manifest: &CandidateChunkManifest,
     logical_offset: u64,
@@ -906,7 +921,7 @@ fn read_alternate_stream_chunk_bytes(
     {
         #[cfg(feature = "tracy")]
         let _span = debug_span!("alternate_logical_stream_check_bucket_bounds").entered();
-        let Ok(metadata) = std::fs::metadata(&bucket_path) else {
+        let Ok(Some(metadata)) = storage.try_metadata(&bucket_path) else {
             return Ok(None);
         };
         if bucket_end > metadata.len() {
@@ -918,6 +933,7 @@ fn read_alternate_stream_chunk_bytes(
         #[cfg(feature = "tracy")]
         let _span = debug_span!("alternate_logical_stream_read_bucket_bytes").entered();
         read_bucket_chunk_bytes(
+            storage,
             bucket_data_dir,
             plan.bucket_segment_id,
             plan.bucket_id,
@@ -1150,7 +1166,7 @@ fn copy_continuation_blocks<W: Write>(
         };
 
         let continuation_offset = continuation.table_offset + continuation.table_prefix_bytes;
-        if has_shard_at_offset(file_chunk_index_dir, continuation_offset) {
+        if has_shard_at_offset(copy_state.storage, file_chunk_index_dir, continuation_offset) {
             remaining = {
                 #[cfg(feature = "tracy")]
                 let _span = debug_span!("copy_file_chunk_continuation_block").entered();
@@ -1165,7 +1181,7 @@ fn copy_continuation_blocks<W: Write>(
             continue;
         }
 
-        if has_shard_at_offset(copy_state.chunk_index_dir, continuation_offset) {
+        if has_shard_at_offset(copy_state.storage, copy_state.chunk_index_dir, continuation_offset) {
             remaining = {
                 #[cfg(feature = "tracy")]
                 let _span = debug_span!("copy_chunk_index_descriptor_run").entered();
@@ -1196,7 +1212,7 @@ fn copy_file_chunk_continuation_block<W: Write>(
     let _span = debug_span!("copy_file_chunk_continuation_block_entries").entered();
 
     let continuation_encoding =
-        detect_continuation_entry_encoding(file_chunk_index_dir, continuation_offset)?;
+        detect_continuation_entry_encoding(copy_state.storage, file_chunk_index_dir, continuation_offset)?;
     let mut entry_offset = continuation_offset;
     let mut entries_read = 0_u64;
 
@@ -1205,6 +1221,7 @@ fn copy_file_chunk_continuation_block<W: Write>(
         let remaining_before = remaining;
 
         let entry = read_continuation_chunk_ref_entry(
+            copy_state.storage,
             file_chunk_index_dir,
             entry_offset,
             continuation_encoding,
@@ -1213,6 +1230,7 @@ fn copy_file_chunk_continuation_block<W: Write>(
             #[cfg(feature = "tracy")]
             let _span = debug_span!("resolve_aux_chunk_ref").entered();
             resolve_aux_chunk_ref(
+                copy_state.storage,
                 copy_state.chunk_index_dir,
                 copy_state.bucket_data_dir,
                 entry.chunk_ref,
@@ -1270,6 +1288,7 @@ fn copy_chunk_index_descriptor_run<W: Write>(
     while remaining != 0 {
         let remaining_before = remaining;
         let resolved = resolve_chunk_ref_cancellable(
+            copy_state.storage,
             copy_state.chunk_index_dir,
             copy_state.bucket_data_dir,
             chunk_ref,
@@ -1350,6 +1369,7 @@ mod tests {
     use crate::hyper::BucketIndexEntry;
     use crate::hyper::VirtualPath;
     use crate::hyper::index::ResolvedChunkRef;
+    use crate::hyper::storage::BackupStorage;
     use crate::hyper::sqlite::CandidateChunkManifest;
     use crate::hyper::sqlite::CandidateChunkManifestSource;
     use crate::hyper::sqlite::CandidateChunkRecord;
@@ -1365,6 +1385,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
         let bucket_segment_dir = bucket_data_dir.join("0");
         std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
         let raw_chunk = [1_u8, 2, 3, 4, 5, 6, 7, 8];
@@ -1376,6 +1397,7 @@ mod tests {
             .expect("path should resolve");
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -1424,6 +1446,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
         let bucket_segment_dir = bucket_data_dir.join("0");
         std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
         let raw_chunk = [1_u8, 2, 3, 4, 5, 6, 7, 8];
@@ -1454,6 +1477,7 @@ mod tests {
         };
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -1517,6 +1541,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
         let bucket_segment_dir = bucket_data_dir.join("0");
         std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
         let raw_chunk = [1_u8, 2, 3, 4, 5, 6, 7, 8];
@@ -1544,6 +1569,7 @@ mod tests {
         };
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -1602,6 +1628,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let source = VirtualPath::default()
             .resolve("/docs/example.bin")
@@ -1611,6 +1638,7 @@ mod tests {
         let raw_chunk = compressed[4..].to_vec();
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -1660,6 +1688,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let source = VirtualPath::default()
             .resolve("/photo/example.jpg")
@@ -1668,6 +1697,7 @@ mod tests {
         let raw_chunk = compress(&jpegish);
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -1717,6 +1747,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let source = VirtualPath::default()
             .resolve("/photo/example.jpg")
@@ -1727,6 +1758,7 @@ mod tests {
         raw_chunk.extend_from_slice(&compressed[4..]);
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -1776,6 +1808,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let source = VirtualPath::default()
             .resolve("/docs/example.bin")
@@ -1793,6 +1826,7 @@ mod tests {
         };
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -1849,6 +1883,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let source = VirtualPath::default()
             .resolve("/docs/example.bin")
@@ -1867,6 +1902,7 @@ mod tests {
         };
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -1923,6 +1959,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let source = VirtualPath::default()
             .resolve("/docs/example.bin")
@@ -1948,6 +1985,7 @@ mod tests {
         };
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -1984,6 +2022,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let source = VirtualPath::default()
             .resolve("/docs/example.bin")
@@ -2006,6 +2045,7 @@ mod tests {
         };
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -2046,6 +2086,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let bucket_segment_dir = bucket_data_dir.join("0");
         std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
@@ -2084,6 +2125,7 @@ mod tests {
             .expect("path should resolve");
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -2209,6 +2251,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
         let bucket_segment_dir = bucket_data_dir.join("12");
         std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
 
@@ -2257,6 +2300,7 @@ mod tests {
             .expect("path should resolve");
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -2322,6 +2366,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
         let bucket_segment_dir = bucket_data_dir.join("12");
         std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
 
@@ -2370,6 +2415,7 @@ mod tests {
             .expect("path should resolve");
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -2435,6 +2481,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
         let bucket_segment_dir = bucket_data_dir.join("12");
         std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
 
@@ -2483,6 +2530,7 @@ mod tests {
             .expect("path should resolve");
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -2548,6 +2596,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
         let bucket_segment_dir = bucket_data_dir.join("12");
         std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
 
@@ -2596,6 +2645,7 @@ mod tests {
             .expect("path should resolve");
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -2661,6 +2711,7 @@ mod tests {
         let chunk_index_dir = temp_dir.path().join("chunk_index");
         std::fs::create_dir_all(&bucket_data_dir).expect("bucket dir should create");
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let source = VirtualPath::default()
             .resolve("/docs/example.bin")
@@ -2668,6 +2719,7 @@ mod tests {
         let raw_chunk = vec![1_u8, 2, 3, 4, 5, 6, 7, 8];
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,
@@ -2719,6 +2771,7 @@ mod tests {
         std::fs::create_dir_all(&chunk_index_dir).expect("chunk index dir should create");
         let bucket_segment_dir = bucket_data_dir.join("12");
         std::fs::create_dir_all(&bucket_segment_dir).expect("bucket segment dir should create");
+        let storage = BackupStorage::open(temp_dir.path()).expect("storage should open");
 
         let chunk0 = b"JPEG-SEG-A-0".to_vec();
         let chunk1 = b"JPEG-SEG-A-1".to_vec();
@@ -2806,6 +2859,7 @@ mod tests {
             .expect("path should resolve");
         let mut output = Vec::new();
         let mut copy_state = CopyState {
+            storage: &storage,
             chunk_index_dir: &chunk_index_dir,
             bucket_data_dir: &bucket_data_dir,
             source: &source,

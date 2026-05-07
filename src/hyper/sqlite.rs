@@ -1,21 +1,40 @@
+use crate::hyper::storage::BackupStorage;
+use eyre::bail;
 use eyre::Context;
 use eyre::Result;
 use rusqlite::Connection;
+use rusqlite::MAIN_DB;
 use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use sqlite_vfs::DatabaseHandle;
+use sqlite_vfs::LockKind;
+use sqlite_vfs::OpenAccess;
+use sqlite_vfs::OpenKind;
+use sqlite_vfs::OpenOptions;
+use sqlite_vfs::Vfs;
+use sqlite_vfs::WalDisabled;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
+use std::io::Cursor;
+use std::io::Error as IoError;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::thread;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 #[cfg(feature = "tracy")]
 use tracing::debug_span;
 
 const CAND_FILE_HEADER_LEN: usize = 64;
 const CAND_FILE_HEADER_MAGIC: [u8; 4] = [0x70, 0x53, 0xA8, 0x6E];
+const SQLITE_IN_MEMORY_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const STORAGE_BACKED_SQLITE_DB_NAME: &str = "backup.db";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileInfoDatabaseSummary {
@@ -95,7 +114,12 @@ impl ShareDirectoryQueryCache {
     /// This function will return an error if the share database cannot be
     /// opened, if the latest version cannot be determined, or if the directory
     /// query fails.
-    pub fn list_rows(&self, path: &Path, parent_name_id: &[u8]) -> Result<Vec<ShareDirectoryEntryRow>> {
+    pub fn list_rows(
+        &self,
+        storage: &BackupStorage,
+        path: &Path,
+        parent_name_id: &[u8],
+    ) -> Result<Vec<ShareDirectoryEntryRow>> {
         let key = ShareDirectoryCacheKey {
             path: path.to_path_buf(),
             parent_name_id: parent_name_id.to_vec(),
@@ -109,12 +133,12 @@ impl ShareDirectoryQueryCache {
         {
             version_id
         } else {
-            let version_id = query_share_latest_version_id(path)?;
+            let version_id = query_share_latest_version_id(storage, path)?;
             lock_or_recover(&self.latest_version_ids).insert(path.to_path_buf(), version_id);
             version_id
         };
 
-        let rows = query_share_directory_rows(path, parent_name_id, latest_version_id)?;
+        let rows = query_share_directory_rows(storage, path, parent_name_id, latest_version_id)?;
         let mut cache = lock_or_recover(&self.rows_by_parent);
         Ok(cache.entry(key).or_insert_with(|| rows.clone()).clone())
     }
@@ -124,12 +148,9 @@ impl ShareDirectoryQueryCache {
 ///
 /// This function will return an error if the database file cannot be opened
 /// read-only or if the expected `file_info` table cannot be queried.
-pub fn summarize_file_info_db(path: &Path) -> Result<FileInfoDatabaseSummary> {
-    let file_size_bytes = std::fs::metadata(path)
-        .wrap_err_with(|| format!("Failed to stat {}", path.display()))?
-        .len();
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .wrap_err_with(|| format!("Failed to open {} read-only", path.display()))?;
+pub fn summarize_file_info_db(storage: &BackupStorage, path: &Path) -> Result<FileInfoDatabaseSummary> {
+    let file_size_bytes = storage.metadata(path)?.len();
+    let connection = open_backup_sqlite_connection(storage, path)?;
 
     Ok(FileInfoDatabaseSummary {
         path: path.to_path_buf(),
@@ -152,19 +173,19 @@ pub fn summarize_file_info_db(path: &Path) -> Result<FileInfoDatabaseSummary> {
 /// This function will return an error if the share database cannot be opened,
 /// if the latest version cannot be determined, or if the directory query fails.
 pub fn list_share_directory_rows(
+    storage: &BackupStorage,
     path: &Path,
     parent_name_id: &[u8],
 ) -> Result<Vec<ShareDirectoryEntryRow>> {
     #[cfg(feature = "tracy")]
     let _span = debug_span!("list_share_directory_rows").entered();
 
-    let latest_version_id = query_share_latest_version_id(path)?;
-    query_share_directory_rows(path, parent_name_id, latest_version_id)
+    let latest_version_id = query_share_latest_version_id(storage, path)?;
+    query_share_directory_rows(storage, path, parent_name_id, latest_version_id)
 }
 
-fn query_share_latest_version_id(path: &Path) -> Result<u64> {
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .wrap_err_with(|| format!("Failed to open {} read-only", path.display()))?;
+fn query_share_latest_version_id(storage: &BackupStorage, path: &Path) -> Result<u64> {
+    let connection = open_backup_sqlite_connection(storage, path)?;
 
     query_u64(
         &connection,
@@ -173,6 +194,7 @@ fn query_share_latest_version_id(path: &Path) -> Result<u64> {
 }
 
 fn query_share_directory_rows(
+    storage: &BackupStorage,
     path: &Path,
     parent_name_id: &[u8],
     latest_version_id: u64,
@@ -183,8 +205,7 @@ fn query_share_directory_rows(
     let connection = {
         #[cfg(feature = "tracy")]
         let _span = debug_span!("open_share_directory_db").entered();
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .wrap_err_with(|| format!("Failed to open {} read-only", path.display()))?
+        open_backup_sqlite_connection(storage, path)?
     };
 
     let mut statement = {
@@ -254,15 +275,15 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// This function will return an error if the candidate database cannot be
 /// opened or a matching manifest cannot be decoded.
 pub fn load_candidate_chunk_manifest(
+    storage: &BackupStorage,
     path: &Path,
     name_id: &[u8],
 ) -> Result<Option<CandidateChunkManifest>> {
-    if !path.exists() {
+    if storage.try_metadata(path)?.is_none() {
         return Ok(None);
     }
 
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .wrap_err_with(|| format!("Failed to open {} read-only", path.display()))?;
+    let connection = open_backup_sqlite_connection(storage, path)?;
 
     let Some(cand_id) = connection
         .query_row(
@@ -276,10 +297,11 @@ pub fn load_candidate_chunk_manifest(
         return Ok(None);
     };
 
-    load_candidate_chunk_manifest_by_id(&connection, path, cand_id)
+    load_candidate_chunk_manifest_by_id(storage, &connection, path, cand_id)
 }
 
 fn load_candidate_chunk_manifest_by_id(
+    storage: &BackupStorage,
     connection: &Connection,
     path: &Path,
     cand_id: i64,
@@ -310,7 +332,7 @@ fn load_candidate_chunk_manifest_by_id(
             }
             CandidateChunkBlobKind::FileIndirection { target_cand_id } => {
                 if let Some(sidecar_manifest) =
-                    load_candidate_chunk_manifest_sidecar(path, target_cand_id)?
+                    load_candidate_chunk_manifest_sidecar(storage, path, target_cand_id)?
                 {
                     return Ok(Some(sidecar_manifest));
                 }
@@ -327,6 +349,7 @@ fn load_candidate_chunk_manifest_by_id(
 }
 
 fn load_candidate_chunk_manifest_sidecar(
+    storage: &BackupStorage,
     candidate_db_path: &Path,
     cand_id: i64,
 ) -> Result<Option<CandidateChunkManifest>> {
@@ -342,11 +365,14 @@ fn load_candidate_chunk_manifest_sidecar(
         .join("@cand_file")
         .join((cand_id / 4096).to_string())
         .join(format!("{cand_id}_1.cand"));
-    if !sidecar_path.is_file() {
+    let Some(sidecar_metadata) = storage.try_metadata(&sidecar_path)? else {
+        return Ok(None);
+    };
+    if !sidecar_metadata.is_file() {
         return Ok(None);
     }
 
-    let bytes = fs::read(&sidecar_path).wrap_err_with(|| {
+    let bytes = storage.read_all(&sidecar_path).wrap_err_with(|| {
         format!(
             "Failed to read candidate sidecar {}",
             sidecar_path.display()
@@ -475,6 +501,250 @@ fn parse_candidate_chunk_manifest(
     })
 }
 
+fn open_backup_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result<Connection> {
+    ensure_sqlite_sidecars_are_safe(storage, path)?;
+
+    let metadata = storage.metadata(path)?;
+    if metadata.len() <= SQLITE_IN_MEMORY_MAX_BYTES {
+        return open_in_memory_sqlite_connection(storage, path);
+    }
+
+    open_vfs_sqlite_connection(storage, path)
+}
+
+fn open_in_memory_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result<Connection> {
+    let bytes = storage.read_all(path)?;
+    let mut connection = Connection::open_in_memory()
+        .wrap_err_with(|| format!("Failed to open in-memory SQLite for {}", path.display()))?;
+    connection
+        .deserialize_read_exact(MAIN_DB, Cursor::new(bytes.as_slice()), bytes.len(), true)
+        .wrap_err_with(|| {
+            format!(
+                "Failed to deserialize SQLite database {} into memory",
+                path.display()
+            )
+        })?;
+    configure_readonly_sqlite_connection(&connection, path)?;
+    Ok(connection)
+}
+
+fn open_vfs_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result<Connection> {
+    let (vfs_name, should_register) = storage.sqlite_vfs_name_for(path)?;
+    if should_register {
+        sqlite_vfs::register(
+            &vfs_name,
+            StorageBackedSqliteVfs {
+                storage: storage.clone(),
+                path: path.to_path_buf(),
+            },
+            false,
+        )
+        .wrap_err_with(|| {
+            format!(
+                "Failed to register storage-backed SQLite VFS {vfs_name} for {}",
+                path.display()
+            )
+        })?;
+    }
+
+    let connection = Connection::open_with_flags_and_vfs(
+        STORAGE_BACKED_SQLITE_DB_NAME,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+        vfs_name.as_str(),
+    )
+    .wrap_err_with(|| format!("Failed to open {} read-only via storage VFS", path.display()))?;
+    configure_readonly_sqlite_connection(&connection, path)?;
+    Ok(connection)
+}
+
+fn configure_readonly_sqlite_connection(connection: &Connection, path: &Path) -> Result<()> {
+    connection
+        .execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")
+        .wrap_err_with(|| {
+            format!(
+                "Failed to configure read-only SQLite pragmas for {}",
+                path.display()
+            )
+        })?;
+    Ok(())
+}
+
+fn ensure_sqlite_sidecars_are_safe(storage: &BackupStorage, path: &Path) -> Result<()> {
+    let wal_path = sqlite_sidecar_path(path, "-wal");
+    if let Some(metadata) = storage.try_metadata(&wal_path)?
+        && metadata.is_file()
+        && metadata.len() > 0
+    {
+        bail!(
+            "Refusing to open {} because {} exists and is non-empty",
+            path.display(),
+            wal_path.display()
+        );
+    }
+
+    Ok(())
+}
+
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut path_with_suffix = path.as_os_str().to_os_string();
+    path_with_suffix.push(suffix);
+    PathBuf::from(path_with_suffix)
+}
+
+#[derive(Debug, Clone)]
+struct StorageBackedSqliteVfs {
+    storage: BackupStorage,
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct StorageBackedSqliteHandle {
+    storage: BackupStorage,
+    path: PathBuf,
+    lock: LockKind,
+}
+
+impl DatabaseHandle for StorageBackedSqliteHandle {
+    type WalIndex = WalDisabled;
+
+    fn size(&self) -> Result<u64, std::io::Error> {
+        self.storage
+            .metadata(&self.path)
+            .map(|metadata| metadata.len())
+            .map_err(report_to_io_error)
+    }
+
+    fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> Result<(), std::io::Error> {
+        let bytes = self
+            .storage
+            .read_range(&self.path, offset, buf.len())
+            .map_err(report_to_io_error)?;
+        buf.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn write_all_at(&mut self, _buf: &[u8], _offset: u64) -> Result<(), std::io::Error> {
+        Err(IoError::new(
+            ErrorKind::PermissionDenied,
+            format!("{} is read-only", self.path.display()),
+        ))
+    }
+
+    fn sync(&mut self, _data_only: bool) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+
+    fn set_len(&mut self, _size: u64) -> Result<(), std::io::Error> {
+        Err(IoError::new(
+            ErrorKind::PermissionDenied,
+            format!("{} is read-only", self.path.display()),
+        ))
+    }
+
+    fn lock(&mut self, lock: LockKind) -> Result<bool, std::io::Error> {
+        if matches!(lock, LockKind::Reserved | LockKind::Pending | LockKind::Exclusive) {
+            return Ok(false);
+        }
+
+        self.lock = lock;
+        Ok(true)
+    }
+
+    fn reserved(&mut self) -> Result<bool, std::io::Error> {
+        Ok(false)
+    }
+
+    fn current_lock(&self) -> Result<LockKind, std::io::Error> {
+        Ok(self.lock)
+    }
+
+    fn wal_index(&self, _readonly: bool) -> Result<Self::WalIndex, std::io::Error> {
+        Ok(WalDisabled)
+    }
+}
+
+impl Vfs for StorageBackedSqliteVfs {
+    type Handle = StorageBackedSqliteHandle;
+
+    fn open(&self, db: &str, opts: OpenOptions) -> Result<Self::Handle, std::io::Error> {
+        if db != STORAGE_BACKED_SQLITE_DB_NAME {
+            return Err(IoError::new(
+                ErrorKind::NotFound,
+                format!("Unknown storage-backed SQLite database {db}"),
+            ));
+        }
+
+        if opts.kind != OpenKind::MainDb {
+            return Err(IoError::new(
+                ErrorKind::PermissionDenied,
+                format!("Unsupported SQLite object kind {:?}", opts.kind),
+            ));
+        }
+
+        if opts.access != OpenAccess::Read {
+            return Err(IoError::new(
+                ErrorKind::PermissionDenied,
+                format!("{} is read-only", self.path.display()),
+            ));
+        }
+
+        Ok(StorageBackedSqliteHandle {
+            storage: self.storage.clone(),
+            path: self.path.clone(),
+            lock: LockKind::None,
+        })
+    }
+
+    fn delete(&self, db: &str) -> Result<(), std::io::Error> {
+        Err(IoError::new(
+            ErrorKind::PermissionDenied,
+            format!("Delete is not supported for storage-backed SQLite database {db}"),
+        ))
+    }
+
+    fn exists(&self, db: &str) -> Result<bool, std::io::Error> {
+        Ok(db == STORAGE_BACKED_SQLITE_DB_NAME)
+    }
+
+    fn temporary_name(&self) -> String {
+        format!(
+            "storage-temp-{}.db",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    }
+
+    fn random(&self, buffer: &mut [i8]) {
+        let mut state = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        for byte in buffer {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = (state >> 32) as u8 as i8;
+        }
+    }
+
+    fn sleep(&self, duration: Duration) -> Duration {
+        thread::sleep(duration);
+        duration
+    }
+
+    fn access(&self, db: &str, write: bool) -> Result<bool, std::io::Error> {
+        Ok(!write && db == STORAGE_BACKED_SQLITE_DB_NAME)
+    }
+
+    fn full_pathname<'a>(&self, db: &'a str) -> Result<Cow<'a, str>, std::io::Error> {
+        Ok(db.into())
+    }
+}
+
+fn report_to_io_error(error: eyre::Report) -> IoError {
+    IoError::new(ErrorKind::Other, error.to_string())
+}
+
 fn query_u64(connection: &Connection, sql: &str) -> Result<u64> {
     #[cfg(feature = "tracy")]
     let _span = debug_span!("query_u64").entered();
@@ -494,7 +764,13 @@ mod tests {
     use super::CandidateChunkManifestSource;
     use super::ShareDirectoryQueryCache;
     use super::load_candidate_chunk_manifest;
+    use crate::hyper::storage::BackupStorage;
     use rusqlite::params;
+    use std::path::Path;
+
+    fn open_storage(path: &Path) -> BackupStorage {
+        BackupStorage::open(path).expect("backup storage should open")
+    }
 
     #[test]
     fn caches_share_directory_rows_in_memory() {
@@ -535,8 +811,9 @@ mod tests {
         drop(connection);
 
         let cache = ShareDirectoryQueryCache::default();
+        let storage = open_storage(temp_dir.path());
         let rows = cache
-            .list_rows(&db_path, &[0xAA, 0xBB])
+            .list_rows(&storage, &db_path, &[0xAA, 0xBB])
             .expect("first cached query should succeed");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].file_name, "child.txt");
@@ -544,7 +821,7 @@ mod tests {
         std::fs::remove_file(&db_path).expect("db should remove after first load");
 
         let cached_rows = cache
-            .list_rows(&db_path, &[0xAA, 0xBB])
+            .list_rows(&storage, &db_path, &[0xAA, 0xBB])
             .expect("cached query should succeed after file removal");
         assert_eq!(cached_rows, rows);
     }
@@ -581,7 +858,8 @@ mod tests {
             )
             .expect("manifest row should insert");
 
-        let loaded = load_candidate_chunk_manifest(path.path(), &[0xAA, 0xBB, 0xCC])
+        let storage = open_storage(path.path().parent().expect("temp file should have parent"));
+        let loaded = load_candidate_chunk_manifest(&storage, path.path(), &[0xAA, 0xBB, 0xCC])
             .expect("manifest should load")
             .expect("manifest should exist");
         assert_eq!(loaded.cand_id, 42);
@@ -622,7 +900,8 @@ mod tests {
             )
             .expect("short blob row should insert");
 
-        let loaded = load_candidate_chunk_manifest(path.path(), &[0xAA, 0xBB, 0xCC])
+        let storage = open_storage(path.path().parent().expect("temp file should have parent"));
+        let loaded = load_candidate_chunk_manifest(&storage, path.path(), &[0xAA, 0xBB, 0xCC])
             .expect("load should succeed");
         assert_eq!(loaded, None);
     }
@@ -663,7 +942,8 @@ mod tests {
             )
             .expect("manifest row should insert");
 
-        let loaded = load_candidate_chunk_manifest(path.path(), &[0xAA, 0xBB, 0xCC])
+        let storage = open_storage(path.path().parent().expect("temp file should have parent"));
+        let loaded = load_candidate_chunk_manifest(&storage, path.path(), &[0xAA, 0xBB, 0xCC])
             .expect("manifest should load")
             .expect("manifest should exist");
         assert_eq!(loaded.cand_id, 42);
@@ -720,7 +1000,8 @@ mod tests {
         sidecar.extend_from_slice(&manifest);
         std::fs::write(sidecar_dir.join("42_1.cand"), sidecar).expect("sidecar should write");
 
-        let loaded = load_candidate_chunk_manifest(&db_path, &[0xAA, 0xBB, 0xCC])
+        let storage = open_storage(temp_dir.path());
+        let loaded = load_candidate_chunk_manifest(&storage, &db_path, &[0xAA, 0xBB, 0xCC])
             .expect("manifest should load")
             .expect("manifest should exist");
         assert_eq!(loaded.cand_id, 42);

@@ -29,7 +29,8 @@ facet-json = "0.44.1"
 figue = { package = "teamy-figue", version = "2.0.1", features = ["arbitrary"] }
 md-5 = "0.10"
 open = "5"
-rusqlite = { version = "0.37.0", features = ["bundled"] }
+rusqlite = { version = "0.37.0", features = ["bundled", "serialize"] }
+sqlite-vfs = "0.2.0"
 dunce = "1.0.5"
 rfd = "0.15"
 eframe = "0.33"

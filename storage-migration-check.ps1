@@ -1,5 +1,6 @@
 param(
 	[string[]]$Paths = @("src\hyper"),
+	[string[]]$ExcludePaths = @("src/hyper/storage.rs"),
 	[int]$Top = 25,
 	[switch]$FailOnFindings,
 	[switch]$Json
@@ -13,7 +14,7 @@ try {
 	$rules = @(
 		[pscustomobject]@{
 			Name = "Direct SQLite open"
-			Pattern = "Connection::open_with_flags|Connection::open\("
+			Pattern = "Connection::open_with_flags\(|Connection::open\("
 			Weight = 100
 			Guidance = "Route SQLite access through archive-owned storage adapters instead of path-based rusqlite opens."
 		}
@@ -49,6 +50,45 @@ try {
 			throw "Path not found: $path"
 		}
 		$resolvedPaths += $path
+	}
+
+	$normalizedExcludePaths = $ExcludePaths | ForEach-Object {
+		($_ -replace '\\', '/').Trim()
+	}
+
+	$excludeLinePatterns = @(
+		'\bmetadata\.is_file\(',
+		'\bmetadata\.is_dir\(',
+		'\bsidecar_metadata\.is_file\(',
+		'\.metadata\(\)\.is_file\(',
+		'\.metadata\(\)\.is_dir\(',
+		'\bstorage\.is_file\(',
+		'\bstorage\.is_dir\(',
+		'\.storage\(\)\.is_file\(',
+		'\.storage\(\)\.is_dir\(',
+		'absolute_destination\.is_dir\(',
+		'Connection::open_with_flags_and_vfs\(',
+		'expect\("temp db should open"\)'
+	)
+
+	function Test-IsExcludedFinding {
+		param(
+			[Parameter(Mandatory = $true)]
+			$Finding
+		)
+
+		$normalizedPath = ($Finding.Path -replace '\\', '/').Trim()
+		if ($normalizedExcludePaths -contains $normalizedPath) {
+			return $true
+		}
+
+		foreach ($pattern in $excludeLinePatterns) {
+			if ($Finding.Text -match $pattern) {
+				return $true
+			}
+		}
+
+		return $false
 	}
 
 	function Invoke-RipgrepRuleSearch {
@@ -142,6 +182,8 @@ try {
 		}
 		$findings += $ruleFindings
 	}
+
+	$findings = $findings | Where-Object { -not (Test-IsExcludedFinding $_) }
 
 	$findings = $findings |
 		Sort-Object Path, Line, Rule -Unique |
