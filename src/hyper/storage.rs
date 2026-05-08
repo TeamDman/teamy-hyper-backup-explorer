@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 #[cfg(feature = "tracy")]
-use tracing::debug;
-#[cfg(feature = "tracy")]
 use tracing::debug_span;
+#[cfg(feature = "tracy")]
+use tracing::warn;
 
 const FULL_FILE_CACHE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 #[cfg(feature = "tracy")]
@@ -550,7 +550,7 @@ impl BackupStorage {
 
         #[cfg(feature = "tracy")]
         if let Some(report) = report {
-            debug!(
+            warn!(
                 path = %report.path.display(),
                 cache_hits = report.cache_hits,
                 callers = %format_cache_hit_caller_report(&report.callers),

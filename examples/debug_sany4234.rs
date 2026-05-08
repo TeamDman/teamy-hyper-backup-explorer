@@ -670,14 +670,20 @@ fn main() -> Result<()> {
         u64::from(virtual_record.file_chunk_offset),
     )?;
     let candidate_chunk_db_path = {
-        let duplicate_path = archive.backup_root().join("Config").join("candidate_chunk.db_dup");
+        let duplicate_path = archive
+            .backup_root()
+            .join("Config")
+            .join("candidate_chunk.db_dup");
         if storage
             .try_metadata(&duplicate_path)?
             .is_some_and(|metadata| metadata.is_file())
         {
             duplicate_path
         } else {
-            archive.backup_root().join("Config").join("candidate_chunk.db")
+            archive
+                .backup_root()
+                .join("Config")
+                .join("candidate_chunk.db")
         }
     };
     let candidate_manifest = entry

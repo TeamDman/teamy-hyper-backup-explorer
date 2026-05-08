@@ -580,8 +580,8 @@ fn open_vfs_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result<Co
 
 fn open_immutable_readonly_sqlite_connection(path: &Path) -> Result<Connection> {
     #[cfg(feature = "tracy")]
-    let _span = debug_span!("open_immutable_readonly_sqlite_connection", path = %path.display())
-        .entered();
+    let _span =
+        debug_span!("open_immutable_readonly_sqlite_connection", path = %path.display()).entered();
 
     // For WAL-backed backup databases, prefer SQLite's immutable read-only URI
     // mode. This keeps SQLite from trying to create or mutate sidecar state in
@@ -774,10 +774,16 @@ impl Vfs for StorageBackedSqliteVfs {
             OpenKind::MainJournal | OpenKind::Wal | OpenKind::SuperJournal => {
                 return Err(IoError::new(
                     ErrorKind::NotFound,
-                    format!("SQLite sidecar {db} is not present for {}", self.path.display()),
+                    format!(
+                        "SQLite sidecar {db} is not present for {}",
+                        self.path.display()
+                    ),
                 ));
             }
-            OpenKind::TempDb | OpenKind::TempJournal | OpenKind::TransientDb | OpenKind::SubJournal => {
+            OpenKind::TempDb
+            | OpenKind::TempJournal
+            | OpenKind::TransientDb
+            | OpenKind::SubJournal => {
                 return Err(IoError::new(
                     ErrorKind::PermissionDenied,
                     format!("Unsupported SQLite object kind {:?}", opts.kind),
@@ -1182,7 +1188,8 @@ mod tests {
 
     #[test]
     fn builds_windows_safe_immutable_sqlite_uri() {
-        let uri = sqlite_immutable_readonly_uri(Path::new(r"J:\nas backup\Config\candidate_chunk.db"));
+        let uri =
+            sqlite_immutable_readonly_uri(Path::new(r"J:\nas backup\Config\candidate_chunk.db"));
 
         assert_eq!(
             uri,
