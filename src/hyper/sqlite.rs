@@ -515,6 +515,10 @@ fn open_backup_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result
         return open_in_memory_sqlite_connection(storage, path);
     }
 
+    if let Ok(connection) = open_immutable_readonly_sqlite_connection(path) {
+        return Ok(connection);
+    }
+
     open_vfs_sqlite_connection(storage, path)
 }
 
@@ -574,6 +578,30 @@ fn open_vfs_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result<Co
     Ok(connection)
 }
 
+fn open_immutable_readonly_sqlite_connection(path: &Path) -> Result<Connection> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("open_immutable_readonly_sqlite_connection", path = %path.display())
+        .entered();
+
+    // For WAL-backed backup databases, prefer SQLite's immutable read-only URI
+    // mode. This keeps SQLite from trying to create or mutate sidecar state in
+    // the backup directory while still letting SQLite interpret the on-disk WAL
+    // metadata safely.
+    let uri = sqlite_immutable_readonly_uri(path);
+    let connection = Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .wrap_err_with(|| {
+        format!(
+            "Failed to open {} read-only via immutable SQLite URI",
+            path.display()
+        )
+    })?;
+    configure_readonly_sqlite_connection(&connection, path)?;
+    Ok(connection)
+}
+
 fn configure_readonly_sqlite_connection(connection: &Connection, path: &Path) -> Result<()> {
     #[cfg(feature = "tracy")]
     let _span =
@@ -613,6 +641,23 @@ fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut path_with_suffix = path.as_os_str().to_os_string();
     path_with_suffix.push(suffix);
     PathBuf::from(path_with_suffix)
+}
+
+fn sqlite_immutable_readonly_uri(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(path.len() + 32);
+    encoded.push_str("file:");
+    for ch in path.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            ' ' => encoded.push_str("%20"),
+            '#' => encoded.push_str("%23"),
+            '?' => encoded.push_str("%3F"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
 }
 
 #[derive(Debug, Clone)]
@@ -724,11 +769,20 @@ impl Vfs for StorageBackedSqliteVfs {
             ));
         }
 
-        if opts.kind != OpenKind::MainDb {
-            return Err(IoError::new(
-                ErrorKind::PermissionDenied,
-                format!("Unsupported SQLite object kind {:?}", opts.kind),
-            ));
+        match opts.kind {
+            OpenKind::MainDb => {}
+            OpenKind::MainJournal | OpenKind::Wal | OpenKind::SuperJournal => {
+                return Err(IoError::new(
+                    ErrorKind::NotFound,
+                    format!("SQLite sidecar {db} is not present for {}", self.path.display()),
+                ));
+            }
+            OpenKind::TempDb | OpenKind::TempJournal | OpenKind::TransientDb | OpenKind::SubJournal => {
+                return Err(IoError::new(
+                    ErrorKind::PermissionDenied,
+                    format!("Unsupported SQLite object kind {:?}", opts.kind),
+                ));
+            }
         }
 
         if opts.access != OpenAccess::Read {
@@ -800,6 +854,10 @@ impl Vfs for StorageBackedSqliteVfs {
 }
 
 fn report_to_io_error(error: eyre::Report) -> IoError {
+    if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
+        return IoError::new(io_error.kind(), io_error.to_string());
+    }
+
     IoError::other(error)
 }
 
@@ -822,6 +880,8 @@ mod tests {
     use super::CandidateChunkManifestSource;
     use super::ShareDirectoryQueryCache;
     use super::load_candidate_chunk_manifest;
+    use super::open_vfs_sqlite_connection;
+    use super::sqlite_immutable_readonly_uri;
     use crate::hyper::storage::BackupStorage;
     use rusqlite::params;
     use std::path::Path;
@@ -1069,5 +1129,64 @@ mod tests {
         assert_eq!(loaded.records[0].chunk_ref, 0x0000_0002_A528_BFFE);
         assert_eq!(loaded.records[0].next_logical_size, 0x1CFA);
         assert_eq!(loaded.records[0].crc32, 0xE5E6_4E4A);
+    }
+
+    #[test]
+    fn opens_large_candidate_db_via_storage_vfs() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let db_path = temp_dir.path().join("candidate_chunk.db");
+        let connection = rusqlite::Connection::open(&db_path).expect("temp db should open");
+        connection
+            .execute_batch(
+                "CREATE TABLE candid_map(name_id_v2 BLOB, cand_id INTEGER);
+                 CREATE TABLE candidate_chunk(cand_id INTEGER, cand_chunks BLOB, db_version INTEGER);",
+            )
+            .expect("schema should create");
+        connection
+            .execute(
+                "INSERT INTO candid_map(name_id_v2, cand_id) VALUES(?1, ?2)",
+                params![vec![0xAA_u8, 0xBB, 0xCC], 42_i64],
+            )
+            .expect("map row should insert");
+        drop(connection);
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&db_path)
+            .expect("db should reopen for resize")
+            .set_len(super::SQLITE_IN_MEMORY_MAX_BYTES + 1)
+            .expect("db should resize past the in-memory threshold");
+
+        let storage = open_storage(temp_dir.path());
+
+        let connection = open_vfs_sqlite_connection(&storage, &db_path)
+            .expect("storage VFS should open the large candidate db");
+        let cand_id: i64 = connection
+            .query_row(
+                "SELECT cand_id FROM candid_map WHERE name_id_v2 = ?1",
+                params![vec![0xAA_u8, 0xBB, 0xCC]],
+                |row| row.get(0),
+            )
+            .expect("query should succeed via storage VFS");
+        assert_eq!(cand_id, 42);
+    }
+
+    #[test]
+    fn preserves_unexpected_eof_for_sqlite_short_reads() {
+        let error = eyre::eyre!(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+
+        let io_error = super::report_to_io_error(error);
+
+        assert_eq!(io_error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn builds_windows_safe_immutable_sqlite_uri() {
+        let uri = sqlite_immutable_readonly_uri(Path::new(r"J:\nas backup\Config\candidate_chunk.db"));
+
+        assert_eq!(
+            uri,
+            "file:J:/nas%20backup/Config/candidate_chunk.db?mode=ro&immutable=1"
+        );
     }
 }

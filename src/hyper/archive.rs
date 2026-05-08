@@ -236,7 +236,17 @@ impl BackupArchive {
 
     #[must_use]
     pub(crate) fn candidate_chunk_db_path(&self) -> PathBuf {
-        self.backup_root.join("Config").join("candidate_chunk.db")
+        let config_dir = self.backup_root.join("Config");
+        let duplicate_path = config_dir.join("candidate_chunk.db_dup");
+
+        // Prefer the duplicate snapshot when it is present. The primary
+        // candidate DB can be WAL-backed, and validation/extraction must never
+        // rely on SQLite mutating or coordinating sidecar state inside the
+        // backup directory.
+        match self.storage.try_metadata(&duplicate_path) {
+            Ok(Some(metadata)) if metadata.is_file() => duplicate_path,
+            _ => config_dir.join("candidate_chunk.db"),
+        }
     }
 
     /// # Errors
