@@ -40,7 +40,7 @@ impl Drop for DetachedWorkerPool {
     }
 }
 
-fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<Job>>>) {
+fn worker_loop(receiver: &Arc<Mutex<mpsc::Receiver<Job>>>) {
     loop {
         let job = {
             let Ok(receiver) = receiver.lock() else {
@@ -63,6 +63,7 @@ fn spawn_detached_worker(
 ) -> eyre::Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Threading::CreateThread;
+    use windows::Win32::System::Threading::THREAD_CREATION_FLAGS;
     use windows_core::Owned;
 
     struct ThreadStart {
@@ -70,29 +71,38 @@ fn spawn_detached_worker(
     }
 
     unsafe extern "system" fn detached_worker_thread(parameter: *mut core::ffi::c_void) -> u32 {
+        // SAFETY: `parameter` comes from `Box::into_raw` below and points to a
+        // valid `ThreadStart` allocation that this thread takes back exactly once.
         let start = unsafe { Box::from_raw(parameter.cast::<ThreadStart>()) };
-        worker_loop(start.receiver);
+        worker_loop(&start.receiver);
         0
     }
 
     let start = Box::new(ThreadStart { receiver });
     let parameter = Box::into_raw(start).cast::<core::ffi::c_void>();
+    // SAFETY: `detached_worker_thread` matches the required calling convention,
+    // and `parameter` remains valid until the new thread takes ownership or the
+    // error path reconstructs the box below.
     let handle = unsafe {
         CreateThread(
             None,
             0,
             Some(detached_worker_thread),
             Some(parameter.cast_const()),
-            Default::default(),
+            THREAD_CREATION_FLAGS::default(),
             None,
         )
     };
     match handle {
         Ok(handle) => {
+            // SAFETY: `CreateThread` returned a live owned handle that must be
+            // closed exactly once on this path.
             let _owned: Owned<HANDLE> = unsafe { Owned::new(handle) };
             Ok(())
         }
         Err(error) => {
+            // SAFETY: thread creation failed, so ownership of `parameter`
+            // never transferred to a worker thread and must be reclaimed here.
             let _ = unsafe { Box::from_raw(parameter.cast::<ThreadStart>()) };
             Err(eyre!("Failed to create detached worker thread: {error}"))
         }
@@ -107,7 +117,7 @@ fn spawn_detached_worker(
 ) -> eyre::Result<()> {
     thread::Builder::new()
         .name(format!("{thread_name}-{thread_index}"))
-        .spawn(move || worker_loop(receiver))
+        .spawn(move || worker_loop(&receiver))
         .map(drop)
         .map_err(|error| eyre!("Failed to create detached worker thread: {error}"))
 }

@@ -167,6 +167,16 @@ Invoke-Step -Label "tests" -Action {
 	}
 }
 
+Invoke-Step -Label "storage migration regression check" -Action {
+	# The storage virtualization migration is intended to be one-and-done. Keep
+	# this checker in the main validation path so direct backup-root I/O does not
+	# quietly creep back into src/hyper over time.
+	& (Join-Path $PSScriptRoot "storage-migration-check.ps1") -FailOnFindings
+	if ($LASTEXITCODE -ne 0) {
+		throw "storage migration regression check failed with exit code $LASTEXITCODE"
+	}
+}
+
 Invoke-Step -Label "tracey status" -Action {
 	tracey query status
 }

@@ -10,11 +10,11 @@ use crate::hyper::index::read_file_chunk_record;
 use crate::hyper::index::read_virtual_file_record;
 use crate::hyper::index::resolve_aux_chunk_ref;
 use crate::hyper::index::resolve_chunk_ref_cancellable;
-use crate::hyper::storage::BackupStorage;
 use crate::hyper::sqlite::CandidateChunkManifest;
 use crate::hyper::sqlite::CandidateChunkManifestSource;
 use crate::hyper::sqlite::CandidateChunkRecord;
 use crate::hyper::sqlite::load_candidate_chunk_manifest;
+use crate::hyper::storage::BackupStorage;
 use crate::hyper::vfs::EntryKind;
 use crate::hyper::vfs::VirtualPath;
 use eyre::Context;
@@ -149,6 +149,10 @@ pub fn read_virtual_file_bytes_from_entry_cancellable(
     Ok(output)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "virtual-file extraction keeps the full copy pipeline in one place for now"
+)]
 fn write_virtual_file_to_writer<W: Write>(
     archive: &BackupArchive,
     source: &VirtualPath,
@@ -191,7 +195,11 @@ fn write_virtual_file_to_writer<W: Write>(
         let virtual_record = {
             #[cfg(feature = "tracy")]
             let _span = debug_span!("read_virtual_file_record").entered();
-            read_virtual_file_record(archive.storage(), archive.virtual_file_index_dir_path(), off_virtual_file)?
+            read_virtual_file_record(
+                archive.storage(),
+                archive.virtual_file_index_dir_path(),
+                off_virtual_file,
+            )?
         };
         let file_chunk_index_dir =
             archive.file_chunk_index_dir_for_id(virtual_record.file_chunk_index_id)?;
@@ -429,7 +437,15 @@ struct AlternateLogicalStreamPlan {
 
 #[derive(Debug, Default)]
 struct AlternateStreamIndexCache {
-    scan_disabled: bool,
+    logged_scan_miss: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BucketIndexRecord {
+    logical_size: u32,
+    bucket_offset: u32,
+    original_size: u32,
+    md5: [u8; 16],
 }
 
 impl CandidateChunkWindow {
@@ -831,19 +847,164 @@ fn try_resolve_alternate_logical_stream_chunk<W: Write>(
         copy_state.alternate_stream_plan = None;
     }
 
-    if !copy_state.alternate_stream_index.scan_disabled {
-        copy_state.alternate_stream_index.scan_disabled = true;
+    if let Some(plan) = find_alternate_stream_plan(
+        copy_state.storage,
+        copy_state.bucket_data_dir,
+        logical_offset,
+        candidate_window,
+    )? {
+        copy_state.alternate_stream_plan = Some(plan.clone());
+        copy_state.check_cancelled()?;
+        let bytes = read_alternate_stream_chunk_bytes(
+            copy_state.storage,
+            copy_state.bucket_data_dir,
+            &manifest,
+            logical_offset,
+            candidate_window,
+            &plan,
+        )?;
+        copy_state.check_cancelled()?;
+        if let Some(bytes) = bytes {
+            return Ok(Some(bytes));
+        }
+        copy_state.alternate_stream_plan = None;
+    }
+
+    if !copy_state.alternate_stream_index.logged_scan_miss {
+        copy_state.alternate_stream_index.logged_scan_miss = true;
         debug!(
             source = %copy_state.source.render(),
             candidate_record_index = candidate_window.record_index,
             candidate_chunk_ref = candidate_window.current.chunk_ref,
             candidate_logical_size = candidate_window.current.logical_size,
             logical_offset,
-            "Alternate logical stream pool-index scan is disabled; relying on descriptor-provided bucket records"
+            "Alternate logical stream pool-index scan did not find a matching stream"
         );
     }
 
     Ok(None)
+}
+
+fn find_alternate_stream_plan(
+    storage: &BackupStorage,
+    bucket_data_dir: &Path,
+    logical_offset: u64,
+    candidate_window: &CandidateChunkWindow,
+) -> Result<Option<AlternateLogicalStreamPlan>> {
+    for segment_entry in storage.read_dir(bucket_data_dir)? {
+        if !segment_entry.metadata().is_dir() {
+            continue;
+        }
+
+        let Ok(bucket_segment_id) = segment_entry.file_name().parse::<u32>() else {
+            continue;
+        };
+
+        for index_entry in storage.read_dir(segment_entry.path())? {
+            if !index_entry.metadata().is_file()
+                || !Path::new(index_entry.file_name())
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("index"))
+            {
+                continue;
+            }
+
+            let Some(bucket_id_text) = index_entry.file_name().strip_suffix(".index") else {
+                continue;
+            };
+            let Ok(bucket_id) = bucket_id_text.parse::<u32>() else {
+                continue;
+            };
+
+            let index_bytes = storage.read_all(index_entry.path())?;
+            if let Some(stream_base_offset) = find_stream_base_offset_in_bucket_index(
+                &index_bytes,
+                logical_offset,
+                candidate_window,
+            )? {
+                return Ok(Some(AlternateLogicalStreamPlan {
+                    bucket_segment_id,
+                    bucket_id,
+                    stream_base_offset,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn find_stream_base_offset_in_bucket_index(
+    index_bytes: &[u8],
+    logical_offset: u64,
+    candidate_window: &CandidateChunkWindow,
+) -> Result<Option<u64>> {
+    let records = parse_bucket_index_records(index_bytes)?;
+    for (index, record) in records.iter().enumerate() {
+        if !bucket_index_record_matches_candidate(record, &candidate_window.current) {
+            continue;
+        }
+
+        let Some(stream_base_offset) = u64::from(record.bucket_offset).checked_sub(logical_offset)
+        else {
+            continue;
+        };
+
+        if let Some(next_candidate) = &candidate_window.next {
+            let Some(next_record) = records.get(index + 1) else {
+                continue;
+            };
+            if !bucket_index_record_matches_candidate(next_record, next_candidate) {
+                continue;
+            }
+
+            let expected_next_offset = u64::from(record.bucket_offset)
+                .checked_add(u64::from(candidate_window.current.logical_size))
+                .wrap_err("alternate logical stream next offset overflowed")?;
+            if u64::from(next_record.bucket_offset) != expected_next_offset {
+                continue;
+            }
+        }
+
+        return Ok(Some(stream_base_offset));
+    }
+
+    Ok(None)
+}
+
+fn parse_bucket_index_records(index_bytes: &[u8]) -> Result<Vec<BucketIndexRecord>> {
+    const BUCKET_INDEX_RECORD_LEN: usize = 32;
+
+    if !index_bytes.len().is_multiple_of(BUCKET_INDEX_RECORD_LEN) {
+        bail!(
+            "Bucket index bytes length {} is not a multiple of {}",
+            index_bytes.len(),
+            BUCKET_INDEX_RECORD_LEN,
+        );
+    }
+
+    let mut records = Vec::with_capacity(index_bytes.len() / BUCKET_INDEX_RECORD_LEN);
+    for chunk in index_bytes.chunks_exact(BUCKET_INDEX_RECORD_LEN) {
+        let mut md5 = [0_u8; 16];
+        md5.copy_from_slice(&chunk[12..28]);
+        records.push(BucketIndexRecord {
+            logical_size: u32::from_be_bytes(chunk[0..4].try_into().expect("slice should fit")),
+            bucket_offset: u32::from_be_bytes(chunk[4..8].try_into().expect("slice should fit")),
+            original_size: u32::from_be_bytes(chunk[8..12].try_into().expect("slice should fit")),
+            md5,
+        });
+    }
+
+    Ok(records)
+}
+
+fn bucket_index_record_matches_candidate(
+    record: &BucketIndexRecord,
+    candidate: &CandidateChunkRecord,
+) -> bool {
+    record.logical_size == candidate.logical_size
+        && record.original_size == candidate.logical_size
+        && record.md5 == candidate.md5
 }
 
 fn read_vendor_prepared_logical_stream_chunk(
@@ -1166,7 +1327,11 @@ fn copy_continuation_blocks<W: Write>(
         };
 
         let continuation_offset = continuation.table_offset + continuation.table_prefix_bytes;
-        if has_shard_at_offset(copy_state.storage, file_chunk_index_dir, continuation_offset) {
+        if has_shard_at_offset(
+            copy_state.storage,
+            file_chunk_index_dir,
+            continuation_offset,
+        ) {
             remaining = {
                 #[cfg(feature = "tracy")]
                 let _span = debug_span!("copy_file_chunk_continuation_block").entered();
@@ -1181,7 +1346,11 @@ fn copy_continuation_blocks<W: Write>(
             continue;
         }
 
-        if has_shard_at_offset(copy_state.storage, copy_state.chunk_index_dir, continuation_offset) {
+        if has_shard_at_offset(
+            copy_state.storage,
+            copy_state.chunk_index_dir,
+            continuation_offset,
+        ) {
             remaining = {
                 #[cfg(feature = "tracy")]
                 let _span = debug_span!("copy_chunk_index_descriptor_run").entered();
@@ -1211,8 +1380,11 @@ fn copy_file_chunk_continuation_block<W: Write>(
     #[cfg(feature = "tracy")]
     let _span = debug_span!("copy_file_chunk_continuation_block_entries").entered();
 
-    let continuation_encoding =
-        detect_continuation_entry_encoding(copy_state.storage, file_chunk_index_dir, continuation_offset)?;
+    let continuation_encoding = detect_continuation_entry_encoding(
+        copy_state.storage,
+        file_chunk_index_dir,
+        continuation_offset,
+    )?;
     let mut entry_offset = continuation_offset;
     let mut entries_read = 0_u64;
 
@@ -1369,10 +1541,10 @@ mod tests {
     use crate::hyper::BucketIndexEntry;
     use crate::hyper::VirtualPath;
     use crate::hyper::index::ResolvedChunkRef;
-    use crate::hyper::storage::BackupStorage;
     use crate::hyper::sqlite::CandidateChunkManifest;
     use crate::hyper::sqlite::CandidateChunkManifestSource;
     use crate::hyper::sqlite::CandidateChunkRecord;
+    use crate::hyper::storage::BackupStorage;
     use lz4_flex::block::compress;
     use lz4_flex::block::compress_prepend_size;
     use md5::Digest;

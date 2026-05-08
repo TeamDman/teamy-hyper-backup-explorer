@@ -118,9 +118,17 @@ impl BackupArchive {
         ensure_file(storage.as_ref(), &index_ver_path, "Config/index_ver.json")?;
         ensure_file(storage.as_ref(), &target_ver_path, "Config/target_ver.json")?;
         ensure_file(storage.as_ref(), &guard_config_path, "Guard/config.json")?;
-        ensure_file(storage.as_ref(), &local_bucket_db_path, "Guard/local_bucket.db")?;
+        ensure_file(
+            storage.as_ref(),
+            &local_bucket_db_path,
+            "Guard/local_bucket.db",
+        )?;
         ensure_file(storage.as_ref(), &local_file_db_path, "Guard/local_file.db")?;
-        ensure_dir(storage.as_ref(), &virtual_file_index_dir, "Config/virtual_file.index")?;
+        ensure_dir(
+            storage.as_ref(),
+            &virtual_file_index_dir,
+            "Config/virtual_file.index",
+        )?;
 
         let mut file_chunk_index_dirs = storage
             .read_dir(&config_dir)?
@@ -250,7 +258,10 @@ impl BackupArchive {
             guard_config: read_guard_config(self.storage(), &self.guard_config_path)?,
             local_bucket_db: summarize_file_info_db(self.storage(), &self.local_bucket_db_path)?,
             local_file_db: summarize_file_info_db(self.storage(), &self.local_file_db_path)?,
-            virtual_file_index: summarize_index_directory(self.storage(), &self.virtual_file_index_dir)?,
+            virtual_file_index: summarize_index_directory(
+                self.storage(),
+                &self.virtual_file_index_dir,
+            )?,
             file_chunk_indexes,
         })
     }

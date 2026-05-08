@@ -114,7 +114,12 @@ pub fn read_virtual_file_record(
     index_dir: &Path,
     off_virtual_file: u64,
 ) -> Result<VirtualFileRecord> {
-    let bytes = read_sharded_bytes(storage, index_dir, off_virtual_file, VIRTUAL_FILE_RECORD_LEN)?;
+    let bytes = read_sharded_bytes(
+        storage,
+        index_dir,
+        off_virtual_file,
+        VIRTUAL_FILE_RECORD_LEN,
+    )?;
     Ok(VirtualFileRecord {
         file_chunk_index_id: u16::from_be_bytes([bytes[48], bytes[49]]),
         file_chunk_offset: u32::from_be_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]),
@@ -247,7 +252,12 @@ fn read_bucket_index_entry_with_layout(
         BucketIndexEntryLayout::Legacy28 => POOL_INDEX_ENTRY_LEN_LEGACY,
         BucketIndexEntryLayout::LayoutD32 => POOL_INDEX_ENTRY_LEN_LAYOUT_D,
     };
-    let bytes = read_file_bytes_at(storage, &index_path, u64::from(bucket_index_offset), entry_len)?;
+    let bytes = read_file_bytes_at(
+        storage,
+        &index_path,
+        u64::from(bucket_index_offset),
+        entry_len,
+    )?;
     let mut checksum = [0_u8; 16];
     checksum.copy_from_slice(&bytes[12..28]);
 
@@ -321,7 +331,9 @@ pub fn resolve_chunk_ref(
     bucket_data_dir: &Path,
     chunk_ref: u64,
 ) -> Result<ChunkRefResolution> {
-    resolve_chunk_ref_cancellable(storage, chunk_index_dir, bucket_data_dir, chunk_ref, || false)
+    resolve_chunk_ref_cancellable(storage, chunk_index_dir, bucket_data_dir, chunk_ref, || {
+        false
+    })
 }
 
 /// # Errors
@@ -335,7 +347,8 @@ pub fn resolve_chunk_ref_cancellable(
     chunk_ref: u64,
     mut should_cancel: impl FnMut() -> bool,
 ) -> Result<ChunkRefResolution> {
-    resolve_chunk_ref_with_cancel(storage,
+    resolve_chunk_ref_with_cancel(
+        storage,
         chunk_index_dir,
         bucket_data_dir,
         chunk_ref,
@@ -343,6 +356,10 @@ pub fn resolve_chunk_ref_cancellable(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "chunk descriptor decoding is intentionally linear so layout probes stay in one place"
+)]
 fn resolve_chunk_ref_with_cancel<F: FnMut() -> bool>(
     storage: &BackupStorage,
     chunk_index_dir: &Path,
@@ -406,8 +423,10 @@ fn resolve_chunk_ref_with_cancel<F: FnMut() -> bool>(
             "Resolving second-level chunk descriptor"
         );
         check_chunk_ref_cancelled(chunk_ref, should_cancel)?;
-        if let Some(resolved) = parse_segmented_aux_direct_descriptor(&second_level)
-            .and_then(|candidate| resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate))
+        if let Some(resolved) =
+            parse_segmented_aux_direct_descriptor(&second_level).and_then(|candidate| {
+                resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+            })
         {
             debug!(
                 chunk_ref,
@@ -437,15 +456,19 @@ fn resolve_chunk_ref_with_cancel<F: FnMut() -> bool>(
         }
 
         if let Some(candidate) = parse_aux_second_level_layout_e(&second_level) {
-            if let Some(resolved) = resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate) {
+            if let Some(resolved) =
+                resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+            {
                 debug!(
                     chunk_ref,
                     second_level_ref, "Resolved chunk descriptor through second.layout_e"
                 );
                 return Ok(ChunkRefResolution::Data(resolved));
             }
-        } else if let Some(resolved) = parse_aux_second_level_layout_d(&second_level)
-            .and_then(|candidate| resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate))
+        } else if let Some(resolved) =
+            parse_aux_second_level_layout_d(&second_level).and_then(|candidate| {
+                resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+            })
         {
             debug!(
                 chunk_ref,
@@ -513,7 +536,8 @@ pub fn resolve_aux_chunk_ref(
     }
 
     if let Some(candidate) = parse_aux_second_level_layout_e(&first_level) {
-        if let Some(resolved) = resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate) {
+        if let Some(resolved) = resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+        {
             return Ok(ChunkRefResolution::Data(resolved));
         }
     } else if let Some(resolved) = parse_aux_second_level_layout_d(&first_level)
@@ -526,8 +550,10 @@ pub fn resolve_aux_chunk_ref(
         && let Ok(second_level) =
             read_chunk_index_descriptor_bytes(storage, chunk_index_dir, second_level_ref)
     {
-        if let Some(resolved) = parse_segmented_aux_direct_descriptor(&second_level)
-            .and_then(|candidate| resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate))
+        if let Some(resolved) =
+            parse_segmented_aux_direct_descriptor(&second_level).and_then(|candidate| {
+                resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+            })
         {
             return Ok(ChunkRefResolution::Data(resolved));
         }
@@ -551,11 +577,15 @@ pub fn resolve_aux_chunk_ref(
         }
 
         if let Some(candidate) = parse_aux_second_level_layout_e(&second_level) {
-            if let Some(resolved) = resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate) {
+            if let Some(resolved) =
+                resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+            {
                 return Ok(ChunkRefResolution::Data(resolved));
             }
-        } else if let Some(resolved) = parse_aux_second_level_layout_d(&second_level)
-            .and_then(|candidate| resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate))
+        } else if let Some(resolved) =
+            parse_aux_second_level_layout_d(&second_level).and_then(|candidate| {
+                resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+            })
         {
             return Ok(ChunkRefResolution::Data(resolved));
         }
@@ -701,7 +731,8 @@ fn read_u48_continuation_chunk_ref_entry(
         });
     }
 
-    let Some(next_continuation) = read_continuation_marker(storage, index_dir, global_offset + 6)? else {
+    let Some(next_continuation) = read_continuation_marker(storage, index_dir, global_offset + 6)?
+    else {
         bail!(
             "Malformed padded continuation entry at offset {global_offset}: trailing bytes are {:02X} {:02X}",
             bytes[6],
@@ -734,7 +765,8 @@ fn read_u56_continuation_chunk_ref_entry(
         });
     }
 
-    let Some(next_continuation) = read_continuation_marker(storage, index_dir, global_offset + 7)? else {
+    let Some(next_continuation) = read_continuation_marker(storage, index_dir, global_offset + 7)?
+    else {
         bail!(
             "Malformed u56 continuation entry at offset {global_offset}: trailing byte is {:02X}",
             bytes[7],
@@ -765,7 +797,8 @@ fn read_u32_continuation_chunk_ref_entry(
         });
     }
 
-    let Some(next_continuation) = read_continuation_marker(storage, index_dir, global_offset + 4)? else {
+    let Some(next_continuation) = read_continuation_marker(storage, index_dir, global_offset + 4)?
+    else {
         bail!(
             "Malformed tagged continuation entry at offset {global_offset}: trailing bytes are {:02X} {:02X} {:02X} {:02X}",
             bytes[4],
@@ -883,9 +916,8 @@ pub fn detect_continuation_entry_encoding(
 pub fn has_shard_at_offset(storage: &BackupStorage, index_dir: &Path, global_offset: u64) -> bool {
     let shard = global_offset / SHARD_SIZE_BYTES;
     storage
-    .try_metadata(&index_dir.join(format!("{shard}.idx")))
-    .map(|metadata| metadata.is_some_and(|metadata| metadata.is_file()))
-        .unwrap_or(false)
+        .try_metadata(&index_dir.join(format!("{shard}.idx")))
+        .is_ok_and(|metadata| metadata.is_some_and(|metadata| metadata.is_file()))
 }
 
 fn parse_file_chunk_continuation(raw: u64) -> Option<FileChunkContinuation> {
@@ -909,7 +941,12 @@ fn read_chunk_index_descriptor_bytes(
     chunk_index_dir: &Path,
     chunk_ref: u64,
 ) -> Result<Vec<u8>> {
-    read_sharded_bytes(storage, chunk_index_dir, chunk_ref, CHUNK_INDEX_DESCRIPTOR_LEN)
+    read_sharded_bytes(
+        storage,
+        chunk_index_dir,
+        chunk_ref,
+        CHUNK_INDEX_DESCRIPTOR_LEN,
+    )
 }
 
 fn format_hex_bytes(bytes: &[u8]) -> String {
@@ -1008,11 +1045,14 @@ pub fn explain_chunk_ref_resolution(
 
     if let Some(second_level_ref) = parse_aux_indirect_descriptor_ref(&first_level) {
         parts.push(format!("second_level_ref=0x{second_level_ref:X}"));
-        let second_level = read_chunk_index_descriptor_bytes(storage, chunk_index_dir, second_level_ref)?;
+        let second_level =
+            read_chunk_index_descriptor_bytes(storage, chunk_index_dir, second_level_ref)?;
         parts.push(format!("second_level={}", format_hex_bytes(&second_level)));
 
-        if let Some(resolved) = parse_segmented_aux_direct_descriptor(&second_level)
-            .and_then(|candidate| resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate))
+        if let Some(resolved) =
+            parse_segmented_aux_direct_descriptor(&second_level).and_then(|candidate| {
+                resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+            })
         {
             parts.push(format_resolved_branch(
                 "second.segmented_aux_direct",
@@ -1038,15 +1078,19 @@ pub fn explain_chunk_ref_resolution(
             return Ok(parts.join(" | "));
         }
 
-        if let Some(resolved) = parse_aux_second_level_layout_d(&second_level)
-            .and_then(|candidate| resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate))
+        if let Some(resolved) =
+            parse_aux_second_level_layout_d(&second_level).and_then(|candidate| {
+                resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+            })
         {
             parts.push(format_resolved_branch("second.layout_d", &resolved));
             return Ok(parts.join(" | "));
         }
 
-        if let Some(resolved) = parse_aux_second_level_layout_e(&second_level)
-            .and_then(|candidate| resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate))
+        if let Some(resolved) =
+            parse_aux_second_level_layout_e(&second_level).and_then(|candidate| {
+                resolve_segmented_bucket_entry(storage, bucket_data_dir, candidate)
+            })
         {
             parts.push(format_resolved_branch("second.layout_e", &resolved));
             return Ok(parts.join(" | "));

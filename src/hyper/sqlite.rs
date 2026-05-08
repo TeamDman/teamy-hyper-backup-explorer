@@ -1,7 +1,7 @@
 use crate::hyper::storage::BackupStorage;
-use eyre::bail;
 use eyre::Context;
 use eyre::Result;
+use eyre::bail;
 use rusqlite::Connection;
 use rusqlite::MAIN_DB;
 use rusqlite::OpenFlags;
@@ -148,7 +148,10 @@ impl ShareDirectoryQueryCache {
 ///
 /// This function will return an error if the database file cannot be opened
 /// read-only or if the expected `file_info` table cannot be queried.
-pub fn summarize_file_info_db(storage: &BackupStorage, path: &Path) -> Result<FileInfoDatabaseSummary> {
+pub fn summarize_file_info_db(
+    storage: &BackupStorage,
+    path: &Path,
+) -> Result<FileInfoDatabaseSummary> {
     let file_size_bytes = storage.metadata(path)?.len();
     let connection = open_backup_sqlite_connection(storage, path)?;
 
@@ -502,6 +505,9 @@ fn parse_candidate_chunk_manifest(
 }
 
 fn open_backup_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result<Connection> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("open_backup_sqlite_connection", path = %path.display()).entered();
+
     ensure_sqlite_sidecars_are_safe(storage, path)?;
 
     let metadata = storage.metadata(path)?;
@@ -513,6 +519,9 @@ fn open_backup_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result
 }
 
 fn open_in_memory_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result<Connection> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("open_in_memory_sqlite_connection", path = %path.display()).entered();
+
     let bytes = storage.read_all(path)?;
     let mut connection = Connection::open_in_memory()
         .wrap_err_with(|| format!("Failed to open in-memory SQLite for {}", path.display()))?;
@@ -529,6 +538,9 @@ fn open_in_memory_sqlite_connection(storage: &BackupStorage, path: &Path) -> Res
 }
 
 fn open_vfs_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result<Connection> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("open_vfs_sqlite_connection", path = %path.display()).entered();
+
     let (vfs_name, should_register) = storage.sqlite_vfs_name_for(path)?;
     if should_register {
         sqlite_vfs::register(
@@ -552,12 +564,21 @@ fn open_vfs_sqlite_connection(storage: &BackupStorage, path: &Path) -> Result<Co
         OpenFlags::SQLITE_OPEN_READ_ONLY,
         vfs_name.as_str(),
     )
-    .wrap_err_with(|| format!("Failed to open {} read-only via storage VFS", path.display()))?;
+    .wrap_err_with(|| {
+        format!(
+            "Failed to open {} read-only via storage VFS",
+            path.display()
+        )
+    })?;
     configure_readonly_sqlite_connection(&connection, path)?;
     Ok(connection)
 }
 
 fn configure_readonly_sqlite_connection(connection: &Connection, path: &Path) -> Result<()> {
+    #[cfg(feature = "tracy")]
+    let _span =
+        debug_span!("configure_readonly_sqlite_connection", path = %path.display()).entered();
+
     connection
         .execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")
         .wrap_err_with(|| {
@@ -570,10 +591,13 @@ fn configure_readonly_sqlite_connection(connection: &Connection, path: &Path) ->
 }
 
 fn ensure_sqlite_sidecars_are_safe(storage: &BackupStorage, path: &Path) -> Result<()> {
+    #[cfg(feature = "tracy")]
+    let _span = debug_span!("ensure_sqlite_sidecars_are_safe", path = %path.display()).entered();
+
     let wal_path = sqlite_sidecar_path(path, "-wal");
     if let Some(metadata) = storage.try_metadata(&wal_path)?
         && metadata.is_file()
-        && metadata.len() > 0
+        && !metadata.is_empty()
     {
         bail!(
             "Refusing to open {} because {} exists and is non-empty",
@@ -608,6 +632,10 @@ impl DatabaseHandle for StorageBackedSqliteHandle {
     type WalIndex = WalDisabled;
 
     fn size(&self) -> Result<u64, std::io::Error> {
+        #[cfg(feature = "tracy")]
+        let _span =
+            debug_span!("storage_backed_sqlite_handle_size", path = %self.path.display()).entered();
+
         self.storage
             .metadata(&self.path)
             .map(|metadata| metadata.len())
@@ -615,6 +643,15 @@ impl DatabaseHandle for StorageBackedSqliteHandle {
     }
 
     fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> Result<(), std::io::Error> {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!(
+            "storage_backed_sqlite_handle_read_exact_at",
+            path = %self.path.display(),
+            offset,
+            len = buf.len()
+        )
+        .entered();
+
         let bytes = self
             .storage
             .read_range(&self.path, offset, buf.len())
@@ -642,7 +679,10 @@ impl DatabaseHandle for StorageBackedSqliteHandle {
     }
 
     fn lock(&mut self, lock: LockKind) -> Result<bool, std::io::Error> {
-        if matches!(lock, LockKind::Reserved | LockKind::Pending | LockKind::Exclusive) {
+        if matches!(
+            lock,
+            LockKind::Reserved | LockKind::Pending | LockKind::Exclusive
+        ) {
             return Ok(false);
         }
 
@@ -667,6 +707,16 @@ impl Vfs for StorageBackedSqliteVfs {
     type Handle = StorageBackedSqliteHandle;
 
     fn open(&self, db: &str, opts: OpenOptions) -> Result<Self::Handle, std::io::Error> {
+        #[cfg(feature = "tracy")]
+        let _span = debug_span!(
+            "storage_backed_sqlite_vfs_open",
+            path = %self.path.display(),
+            db,
+            access = ?opts.access,
+            kind = ?opts.kind
+        )
+        .entered();
+
         if db != STORAGE_BACKED_SQLITE_DB_NAME {
             return Err(IoError::new(
                 ErrorKind::NotFound,
@@ -717,13 +767,21 @@ impl Vfs for StorageBackedSqliteVfs {
     }
 
     fn random(&self, buffer: &mut [i8]) {
-        let mut state = SystemTime::now()
+        let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos() as u64;
+            .as_nanos()
+            .to_le_bytes();
+        let mut seed = [0_u8; 8];
+        seed.copy_from_slice(&nanos[..8]);
+        let mut state = u64::from_le_bytes(seed);
         for byte in buffer {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            *byte = (state >> 32) as u8 as i8;
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let next = u8::try_from((state >> 32) & u64::from(u8::MAX))
+                .expect("masked pseudo-random byte should fit in u8");
+            *byte = i8::from_ne_bytes([next]);
         }
     }
 
@@ -742,7 +800,7 @@ impl Vfs for StorageBackedSqliteVfs {
 }
 
 fn report_to_io_error(error: eyre::Report) -> IoError {
-    IoError::new(ErrorKind::Other, error.to_string())
+    IoError::other(error)
 }
 
 fn query_u64(connection: &Connection, sql: &str) -> Result<u64> {

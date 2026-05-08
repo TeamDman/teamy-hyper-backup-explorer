@@ -1,9 +1,9 @@
+use crate::hyper::storage::BackupStorage;
 use eyre::Context;
 use eyre::Result;
 use facet::Facet;
 use std::fmt;
 use std::path::Path;
-use crate::hyper::storage::BackupStorage;
 
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct BackupVersion {

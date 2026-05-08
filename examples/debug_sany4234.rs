@@ -20,6 +20,7 @@ use teamy_hyper_backup_explorer::hyper::index::resolve_aux_chunk_ref;
 use teamy_hyper_backup_explorer::hyper::index::resolve_chunk_ref;
 use teamy_hyper_backup_explorer::hyper::sqlite::CandidateChunkManifest;
 use teamy_hyper_backup_explorer::hyper::sqlite::load_candidate_chunk_manifest;
+use teamy_hyper_backup_explorer::hyper::storage::BackupStorage;
 use teamy_hyper_backup_explorer::hyper::vfs::VirtualPath;
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -589,12 +590,14 @@ fn probe_repeating_seed_remaps(
 fn render_resolution(
     label: &str,
     resolution: Result<ChunkRefResolution>,
+    storage: &BackupStorage,
     bucket_data_dir: &std::path::Path,
 ) -> Result<String> {
     match resolution? {
         ChunkRefResolution::Skip => Ok(format!("{label}=SKIP")),
         ChunkRefResolution::Data(resolved) => {
             let bytes = read_bucket_chunk_bytes(
+                storage,
                 bucket_data_dir,
                 resolved.bucket_segment_id,
                 resolved.bucket_id,
@@ -651,15 +654,18 @@ fn main() -> Result<()> {
     let entry = archive.resolve_entry(&source)?;
     let off_virtual_file = entry.off_virtual_file.expect("file pointer");
     let backup_root = archive.backup_root();
+    let storage = BackupStorage::open(backup_root)?;
     let virtual_file_index_dir = backup_root.join("Config").join("virtual_file.index");
     let chunk_index_dir = backup_root.join("Pool").join("chunk_index");
     let bucket_data_dir = backup_root.join("Pool").join("0");
-    let virtual_record = read_virtual_file_record(&virtual_file_index_dir, off_virtual_file)?;
+    let virtual_record =
+        read_virtual_file_record(&storage, &virtual_file_index_dir, off_virtual_file)?;
     let file_chunk_index_dir = backup_root.join("Config").join(format!(
         "file_chunk{}.index",
         virtual_record.file_chunk_index_id
     ));
     let file_chunk_record = read_file_chunk_record(
+        &storage,
         &file_chunk_index_dir,
         u64::from(virtual_record.file_chunk_offset),
     )?;
@@ -669,7 +675,7 @@ fn main() -> Result<()> {
         .join("candidate_chunk.db");
     let candidate_manifest = entry
         .name_id()
-        .map(|name_id| load_candidate_chunk_manifest(&candidate_chunk_db_path, name_id))
+        .map(|name_id| load_candidate_chunk_manifest(&storage, &candidate_chunk_db_path, name_id))
         .transpose()?
         .flatten();
     let compare_head = compare_path
@@ -734,8 +740,12 @@ fn main() -> Result<()> {
     {
         let mut layout_d_index_offset = None;
         if index < 3 {
-            let explanation =
-                explain_chunk_ref_resolution(&chunk_index_dir, &bucket_data_dir, chunk_ref)?;
+            let explanation = explain_chunk_ref_resolution(
+                &storage,
+                &chunk_index_dir,
+                &bucket_data_dir,
+                chunk_ref,
+            )?;
             if explanation.contains("layout_d") {
                 let first_level_raw = read_chunk_descriptor_bytes(&chunk_index_dir, chunk_ref)?;
                 let second_level_ref = u32::from_be_bytes([
@@ -750,12 +760,14 @@ fn main() -> Result<()> {
             }
             let direct = render_resolution(
                 "direct",
-                resolve_chunk_ref(&chunk_index_dir, &bucket_data_dir, chunk_ref),
+                resolve_chunk_ref(&storage, &chunk_index_dir, &bucket_data_dir, chunk_ref),
+                &storage,
                 &bucket_data_dir,
             )?;
             let aux = render_resolution(
                 "aux",
-                resolve_aux_chunk_ref(&chunk_index_dir, &bucket_data_dir, chunk_ref),
+                resolve_aux_chunk_ref(&storage, &chunk_index_dir, &bucket_data_dir, chunk_ref),
+                &storage,
                 &bucket_data_dir,
             )?;
             println!("    probe: {explanation}");
@@ -763,13 +775,14 @@ fn main() -> Result<()> {
             println!("    probe: {aux}");
         }
 
-        let resolved = resolve_chunk_ref(&chunk_index_dir, &bucket_data_dir, chunk_ref)?;
+        let resolved = resolve_chunk_ref(&storage, &chunk_index_dir, &bucket_data_dir, chunk_ref)?;
         match resolved {
             ChunkRefResolution::Skip => {
                 println!("{index}: SKIP ref={chunk_ref}");
             }
             ChunkRefResolution::Data(resolved) => {
                 let bytes = read_bucket_chunk_bytes(
+                    &storage,
                     &bucket_data_dir,
                     resolved.bucket_segment_id,
                     resolved.bucket_id,

@@ -22,6 +22,8 @@ pub use session::Session;
 pub use session::SessionResponse;
 pub use sqlite::FileInfoDatabaseSummary;
 pub use storage::BackupStorage;
+pub use storage::BackupStorageMetricsSnapshot;
+pub use storage::StoragePathMetricsSnapshot;
 pub use vfs::DirectoryEntry;
 pub use vfs::EntryKind;
 pub use vfs::VirtualPath;

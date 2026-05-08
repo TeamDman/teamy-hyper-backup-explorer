@@ -294,15 +294,21 @@ fn list_root_shares(archive: &BackupArchive) -> Result<Vec<DirectoryEntry>> {
         .filter(|entry| entry.metadata().is_dir())
         .filter_map(|entry| {
             let share_db_path = entry.path().join("1.db");
-            archive.storage().is_file(&share_db_path).ok().and_then(|is_file| {
-                is_file.then(|| DirectoryEntry {
-                    name: entry.file_name().to_string(),
-                    kind: EntryKind::Directory,
-                    size: 0,
-                    off_virtual_file: None,
-                    name_id: None,
+            archive
+                .storage()
+                .try_metadata(&share_db_path)
+                .ok()
+                .and_then(|metadata| {
+                    metadata
+                        .is_some_and(|metadata| metadata.is_file())
+                        .then(|| DirectoryEntry {
+                            name: entry.file_name().to_string(),
+                            kind: EntryKind::Directory,
+                            size: 0,
+                            off_virtual_file: None,
+                            name_id: None,
+                        })
                 })
-            })
         })
         .collect::<Vec<_>>();
     shares.sort_by_cached_key(|entry| entry.name.to_ascii_lowercase());
